@@ -120,9 +120,15 @@ struct ExportData {
 
 pub fn export(path: &Path, format: ExportFormat, output: &mut dyn Write) -> Result<ExportSummary> {
     let loaded = crate::diff::load_saved_report(path, "export")?;
-    crate::report::validate_compatibility(&loaded.value)
-        .context("export input is not a valid Banshee report")?;
-    let data = collect(&loaded.value)?;
+    let data = if loaded.value.get("kind").and_then(Value::as_str)
+        == Some("banshee-behavior-indicators")
+    {
+        collect_behavior(&loaded.value)?
+    } else {
+        crate::report::validate_compatibility(&loaded.value)
+            .context("export input is not a valid Banshee report")?;
+        collect(&loaded.value)?
+    };
     match format {
         ExportFormat::Stix => {
             let bundle = stix_bundle(&data, &now_timestamp()?);
@@ -139,6 +145,37 @@ pub fn export(path: &Path, format: ExportFormat, output: &mut dyn Write) -> Resu
         ExportFormat::Csv => write_csv(output, &data)?,
     }
     Ok(data.summary)
+}
+
+fn collect_behavior(report: &Value) -> Result<ExportData> {
+    anyhow::ensure!(
+        report.get("schema_version").and_then(Value::as_u64) == Some(1),
+        "unsupported behavior indicator schema_version"
+    );
+    let sha256 = report
+        .get("sample_sha256")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .context("behavior report is missing a valid 'sample_sha256'")?;
+    let name = report
+        .get("case_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("behavior-case")
+        .to_owned();
+    let sample = Sample {
+        name,
+        md5: String::new(),
+        sha1: String::new(),
+        sha256,
+    };
+    let iocs = report
+        .pointer("/observables/iocs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    Ok(collect_iocs(sample, iocs))
 }
 
 fn collect(report: &Value) -> Result<ExportData> {
@@ -158,7 +195,15 @@ fn collect(report: &Value) -> Result<ExportData> {
         sha1: text("/hashes/sha1")?,
         sha256: text("/hashes/sha256")?,
     };
+    let iocs = report
+        .pointer("/content_analysis/report/iocs/iocs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    Ok(collect_iocs(sample, iocs))
+}
 
+fn collect_iocs(sample: Sample, iocs: &[Value]) -> ExportData {
     let mut summary = ExportSummary {
         exported: 0,
         skipped_redacted: 0,
@@ -166,11 +211,6 @@ fn collect(report: &Value) -> Result<ExportData> {
     };
     let mut seen = BTreeSet::new();
     let mut observables = Vec::new();
-    let iocs = report
-        .pointer("/content_analysis/report/iocs/iocs")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     for ioc in iocs {
         let kind = ioc.get("kind").and_then(Value::as_str).unwrap_or_default();
         let value = ioc.get("value").and_then(Value::as_str).unwrap_or_default();
@@ -201,22 +241,24 @@ fn collect(report: &Value) -> Result<ExportData> {
             .then_with(|| left.value.cmp(&right.value))
     });
     summary.exported = observables.len();
-    Ok(ExportData {
+    ExportData {
         sample,
         observables,
         summary,
-    })
+    }
 }
 
 fn stix_bundle(data: &ExportData, timestamp: &str) -> Value {
     let mut objects = Vec::new();
     let mut references = Vec::new();
 
-    let sample_hashes = BTreeMap::from([
-        ("MD5", data.sample.md5.as_str()),
-        ("SHA-1", data.sample.sha1.as_str()),
-        ("SHA-256", data.sample.sha256.as_str()),
-    ]);
+    let mut sample_hashes = BTreeMap::from([("SHA-256", data.sample.sha256.as_str())]);
+    if !data.sample.md5.is_empty() {
+        sample_hashes.insert("MD5", data.sample.md5.as_str());
+    }
+    if !data.sample.sha1.is_empty() {
+        sample_hashes.insert("SHA-1", data.sample.sha1.as_str());
+    }
     let sample = json!({
         "type": "file",
         "spec_version": "2.1",
@@ -357,26 +399,21 @@ fn uuid_v5(namespace: &[u8; 16], name: &[u8]) -> String {
 }
 
 fn misp_event(data: &ExportData, now: OffsetDateTime) -> Value {
-    let mut attributes = vec![
-        misp_attribute(
-            "filename|md5",
-            "Payload delivery",
-            &format!("{}|{}", data.sample.name, data.sample.md5),
-            "analyzed sample",
-        ),
-        misp_attribute(
-            "filename|sha1",
-            "Payload delivery",
-            &format!("{}|{}", data.sample.name, data.sample.sha1),
-            "analyzed sample",
-        ),
-        misp_attribute(
-            "filename|sha256",
-            "Payload delivery",
-            &format!("{}|{}", data.sample.name, data.sample.sha256),
-            "analyzed sample",
-        ),
-    ];
+    let mut attributes = Vec::new();
+    for (attr_type, value) in [
+        ("filename|md5", &data.sample.md5),
+        ("filename|sha1", &data.sample.sha1),
+        ("filename|sha256", &data.sample.sha256),
+    ] {
+        if !value.is_empty() {
+            attributes.push(misp_attribute(
+                attr_type,
+                "Payload delivery",
+                &format!("{}|{value}", data.sample.name),
+                "analyzed sample",
+            ));
+        }
+    }
     for observable in &data.observables {
         let (kind, category, comment) = match observable.kind {
             ObservableKind::Domain => ("domain", "Network activity", "observed in sample content"),
@@ -444,12 +481,14 @@ fn write_csv(output: &mut dyn Write, data: &ExportData) -> Result<()> {
         ("sample_sha1", &data.sample.sha1),
         ("sample_sha256", &data.sample.sha256),
     ] {
-        writeln!(
-            output,
-            "{kind},{},1,{}",
-            csv_field(value),
-            csv_field(&data.sample.name)
-        )?;
+        if !value.is_empty() {
+            writeln!(
+                output,
+                "{kind},{},1,{}",
+                csv_field(value),
+                csv_field(&data.sample.name)
+            )?;
+        }
     }
     for observable in &data.observables {
         writeln!(

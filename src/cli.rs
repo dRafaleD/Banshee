@@ -380,13 +380,21 @@ pub struct ExtractArgs {
 
 #[derive(Debug, Args)]
 pub struct BehaviorArgs {
-    /// VespDex behavior report or capture JSON path
+    /// VespDex behavior report or capture JSON path (or `-` for stdin)
     #[arg(value_name = "PATH", required_unless_present = "file")]
     pub path: Option<PathBuf>,
 
     /// Read the VespDex behavior report or capture JSON from this path
     #[arg(short, long, value_name = "PATH", conflicts_with = "path")]
     pub file: Option<PathBuf>,
+
+    /// Restrict extracted observables to specific kinds (domain, ipv4, ipv6, url)
+    #[arg(long, value_delimiter = ',', value_enum)]
+    pub only: Vec<crate::behavior::BehaviorObservableKind>,
+
+    /// Restrict inspected VespDex events to selected kinds (dns-query, network-connection)
+    #[arg(long, value_delimiter = ',', value_enum)]
+    pub event_kind: Vec<crate::behavior::BehaviorEventKind>,
 
     /// Suppress IOCs matching entries in a local known-safe list; supports * wildcards
     #[arg(long, value_name = "PATH")]

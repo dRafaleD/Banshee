@@ -84,6 +84,16 @@ pub(crate) fn read_regular_text_file_limited(
         .with_context(|| format!("{label} '{}' is not valid UTF-8", path.display()))
 }
 
+/// Reads UTF-8 text from non-interactive stdin up to `limit` bytes.
+pub(crate) fn read_limited_stdin_text(limit: u64, label: &str) -> Result<String> {
+    if io::stdin().is_terminal() {
+        bail!("no {label} provided on stdin; pass a file path or pipe JSON data");
+    }
+    let bytes = read_limited_with_limit(io::stdin(), limit)
+        .with_context(|| format!("failed to read {label} from stdin"))?;
+    String::from_utf8(bytes).with_context(|| format!("{label} on stdin is not valid UTF-8"))
+}
+
 fn read_limited_with_limit<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>> {
     let mut value = Vec::new();
     reader

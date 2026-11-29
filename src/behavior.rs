@@ -41,6 +41,43 @@ pub struct BehaviorIndicatorsReport {
     pub observables: IocReport,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+pub enum BehaviorObservableKind {
+    Domain,
+    Ipv4,
+    Ipv6,
+    Url,
+}
+
+impl BehaviorObservableKind {
+    fn matches_ioc(self, kind: IocKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Domain, IocKind::Domain)
+                | (Self::Ipv4, IocKind::Ipv4)
+                | (Self::Ipv6, IocKind::Ipv6)
+                | (Self::Url, IocKind::Url)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+pub enum BehaviorEventKind {
+    #[value(name = "dns-query")]
+    DnsQuery,
+    #[value(name = "network-connection")]
+    NetworkConnection,
+}
+
+impl BehaviorEventKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DnsQuery => "dns-query",
+            Self::NetworkConnection => "network-connection",
+        }
+    }
+}
+
 pub struct BehaviorExtractConfig<'a> {
     pub path: &'a Path,
     pub allowlist: &'a PatternList,
@@ -49,14 +86,20 @@ pub struct BehaviorExtractConfig<'a> {
     pub max_locations: usize,
     pub max_matches: usize,
     pub defanged: bool,
+    pub only: &'a [BehaviorObservableKind],
+    pub event_kinds: &'a [BehaviorEventKind],
 }
 
 pub fn analyze_file(config: BehaviorExtractConfig<'_>) -> Result<BehaviorIndicatorsReport> {
-    let raw = crate::input::read_regular_text_file_limited(
-        config.path,
-        MAX_BEHAVIOR_BYTES,
-        "behavior report",
-    )?;
+    let raw = if config.path == Path::new("-") {
+        crate::input::read_limited_stdin_text(MAX_BEHAVIOR_BYTES, "behavior report")?
+    } else {
+        crate::input::read_regular_text_file_limited(
+            config.path,
+            MAX_BEHAVIOR_BYTES,
+            "behavior report",
+        )?
+    };
     analyze_str(&raw, config)
 }
 
@@ -89,12 +132,22 @@ pub fn analyze_str(
         doc.events.len()
     );
 
-    let source_display = config.path.display().to_string();
+    let source_display = if config.path == Path::new("-") {
+        "stdin".to_owned()
+    } else {
+        config.path.display().to_string()
+    };
     let event_count = doc.events.len();
     let mut network_event_count = 0usize;
     let mut merged: BTreeMap<(IocKind, String), Ioc> = BTreeMap::new();
     let mut seen_event_locs: HashSet<(IocKind, String, usize)> = HashSet::new();
     let mut match_limit_reached = false;
+    let include_ip = config.only.is_empty()
+        || config.only.contains(&BehaviorObservableKind::Ipv4)
+        || config.only.contains(&BehaviorObservableKind::Ipv6);
+    let include_domain =
+        config.only.is_empty() || config.only.contains(&BehaviorObservableKind::Domain);
+    let include_url = config.only.is_empty() || config.only.contains(&BehaviorObservableKind::Url);
 
     for (idx, event) in doc.events.iter().enumerate() {
         let is_network = matches!(event.kind.as_str(), "network-connection" | "dns-query");
@@ -102,11 +155,19 @@ pub fn analyze_str(
             continue;
         }
         network_event_count += 1;
+        if !config.event_kinds.is_empty()
+            && !config
+                .event_kinds
+                .iter()
+                .any(|allowed| allowed.as_str() == event.kind)
+        {
+            continue;
+        }
         let one_based_pos = idx + 1;
         let opts = ExtractOptions {
-            include_ip: true,
-            include_domain: true,
-            include_url: true,
+            include_ip,
+            include_domain,
+            include_url,
             allowlist: config.allowlist.clone(),
             denylist: config.denylist.clone(),
             sort: IocSort::Kind,
@@ -123,6 +184,14 @@ pub fn analyze_str(
                 ioc_item.kind,
                 IocKind::Domain | IocKind::Ipv4 | IocKind::Ipv6 | IocKind::Url
             ) {
+                continue;
+            }
+            if !config.only.is_empty()
+                && !config
+                    .only
+                    .iter()
+                    .any(|allowed| allowed.matches_ioc(ioc_item.kind))
+            {
                 continue;
             }
             if config.defanged {
@@ -270,6 +339,8 @@ mod tests {
                 max_locations: 20,
                 max_matches: 10_000,
                 defanged: false,
+                only: &[],
+                event_kinds: &[],
             },
         )
         .expect("behavior extract");
@@ -290,5 +361,24 @@ mod tests {
                 ("192.0.2.1".to_string(), Some(3)),
             ]
         );
+
+        let filtered = analyze_str(
+            &doc,
+            BehaviorExtractConfig {
+                path: Path::new("report.json"),
+                allowlist: &PatternList::default(),
+                denylist: &PatternList::default(),
+                sort: IocSort::Kind,
+                max_locations: 20,
+                max_matches: 10_000,
+                defanged: false,
+                only: &[BehaviorObservableKind::Ipv4],
+                event_kinds: &[BehaviorEventKind::NetworkConnection],
+            },
+        )
+        .expect("filtered behavior extract");
+        assert_eq!(filtered.observables.iocs.len(), 1);
+        assert_eq!(filtered.observables.iocs[0].value, "192.0.2.1");
+        assert_eq!(filtered.observables.iocs[0].first_line, Some(3));
     }
 }

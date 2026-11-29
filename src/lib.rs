@@ -289,6 +289,8 @@ pub fn run_with(cli: Cli) -> Result<RunOutcome> {
                 max_locations: args.max_locations,
                 max_matches: args.max_matches,
                 defanged: args.defang && format == output::OutputFormat::Text,
+                only: &args.only,
+                event_kinds: &args.event_kind,
             })?;
             has_findings |= report.observables.total > 0;
             behavior::print_report(&report, format, args.defang, args.summary)?;

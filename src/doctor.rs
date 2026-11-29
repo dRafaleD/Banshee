@@ -74,6 +74,7 @@ pub fn run() -> DoctorReport {
             },
         },
         check("decoder self-test", check_decoder),
+        check("behavior-report v1 parser", check_behavior_v1),
         check("rule engine", check_rules),
         check("TLD snapshot", check_tlds),
         check("temporary directory", check_temporary_directory),
@@ -199,6 +200,35 @@ fn check_decoder() -> Result<String> {
         );
     }
     Ok("Base64 and URL layers decoded".to_owned())
+}
+
+fn check_behavior_v1() -> Result<String> {
+    let sha = "a".repeat(64);
+    let doc = format!(
+        r#"{{"kind":"asphdex-behavior-report","schemaVersion":1,"caseId":"doctor","sampleSha256":"{sha}","source":"doctor","events":[{{"timestamp":"2026-11-29T00:00:00Z","kind":"file-write","detail":"ignored.example"}},{{"timestamp":"2026-11-29T00:00:01Z","kind":"dns-query","detail":"doctor.example"}}]}}"#
+    );
+    let rep = crate::behavior::analyze_str(
+        &doc,
+        crate::behavior::BehaviorExtractConfig {
+            path: Path::new("doctor-behavior.json"),
+            allowlist: &crate::ioc::PatternList::default(),
+            denylist: &crate::ioc::PatternList::default(),
+            sort: crate::ioc::IocSort::Kind,
+            max_locations: 20,
+            max_matches: 1000,
+            defanged: false,
+            only: &[],
+            event_kinds: &[],
+        },
+    )?;
+    if rep.event_count != 2 || rep.observables.total != 1 {
+        bail!(
+            "unexpected behavior parse counts: events={} observables={}",
+            rep.event_count,
+            rep.observables.total
+        );
+    }
+    Ok("synthetic asphdex-behavior-report v1 parsed".to_owned())
 }
 
 fn check_rules() -> Result<String> {

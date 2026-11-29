@@ -1840,5 +1840,50 @@ fn behavior_extracts_network_iocs_from_vespdex_reports_with_event_positions() {
         pairs,
         vec![("192.0.2.1".to_string(), 3), ("example.org".to_string(), 2),]
     );
+
+    let indicators_path = directory.join("behavior-iocs.json");
+    std::fs::write(&indicators_path, &output.stdout).expect("write indicators JSON");
+
+    let stix = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["export"])
+        .arg(&indicators_path)
+        .args(["--format", "stix"])
+        .output()
+        .expect("export stix");
+    assert!(
+        stix.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stix.stderr)
+    );
+    let stix_val: serde_json::Value = serde_json::from_slice(&stix.stdout).expect("stix JSON");
+    assert_eq!(stix_val["type"], "bundle");
+    assert_eq!(stix_val["objects"].as_array().expect("objects").len(), 4);
+
+    let stdin_run = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args([
+            "behavior",
+            "-",
+            "--only",
+            "domain",
+            "--event-kind",
+            "dns-query",
+        ])
+        .write_stdin(std::fs::read(&report_path).expect("read behavior"))
+        .output()
+        .expect("run stdin behavior");
+    assert!(
+        stdin_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdin_run.stderr)
+    );
+    let stdin_val: serde_json::Value =
+        serde_json::from_slice(&stdin_run.stdout).expect("stdin JSON");
+    let stdin_iocs = stdin_val["observables"]["iocs"].as_array().expect("iocs");
+    assert_eq!(stdin_iocs.len(), 1);
+    assert_eq!(stdin_iocs[0]["value"], "example.org");
+    assert_eq!(stdin_iocs[0]["first_line"], 2);
+
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
