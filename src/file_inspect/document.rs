@@ -630,10 +630,14 @@ pub(super) fn is_lnk(bytes: &[u8]) -> bool {
 
 pub(super) fn inspect_lnk(bytes: &[u8]) -> Result<DocumentReport> {
     let flags = read_u32(bytes, 0x14, true).context("truncated shortcut header")?;
+    let file_size = read_u32(bytes, 0x34, true).context("truncated shortcut header")?;
     let show_command = read_u32(bytes, 0x3C, true).context("truncated shortcut header")?;
     let unicode = flags & 0x80 != 0;
     let mut offset = LNK_HEADER_SIZE as usize;
     let mut report = DocumentReport::new("Windows shortcut (LNK)");
+    if file_size > 0 {
+        report.property("Target size (bytes)", file_size.to_string());
+    }
     // Target timestamps copied into the header when the shortcut was made.
     for (at, name) in [
         (0x1C, "Target created (UTC)"),
@@ -666,6 +670,9 @@ pub(super) fn inspect_lnk(bytes: &[u8]) -> Result<DocumentReport> {
             .context("link info exceeds the file")?;
         if let Some(path) = link_info_base_path(info) {
             report.property("Target path", path);
+        }
+        if let Some(share) = link_info_network_share(info) {
+            report.property("Network share", share);
         }
         offset += size;
     }
@@ -703,6 +710,10 @@ pub(super) fn inspect_lnk(bytes: &[u8]) -> Result<DocumentReport> {
             inspect_lnk_arguments(&value, &mut report);
         }
         report.property(name, value);
+    }
+
+    if let Some(machine_id) = extract_lnk_tracker_machine_id(&bytes[offset..]) {
+        report.property("Tracker machine ID", machine_id);
     }
 
     if show_command == 7 {
@@ -804,6 +815,59 @@ fn link_info_base_path(info: &[u8]) -> Option<String> {
         .map(|byte| char::from(*byte))
         .collect::<String>();
     (!path.is_empty()).then_some(path)
+}
+
+fn read_c_string(slice: &[u8], limit: usize) -> Option<String> {
+    let text: String = slice
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .take(limit)
+        .filter(|byte| byte.is_ascii_graphic() || **byte == b' ')
+        .map(|byte| char::from(*byte))
+        .collect();
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn link_info_network_share(info: &[u8]) -> Option<String> {
+    let link_flags = read_u32(info, 8, true)?;
+    if link_flags & 0x2 == 0 {
+        return None;
+    }
+    let cnrl_offset = read_u32(info, 0x14, true)? as usize;
+    let cnrl = info.get(cnrl_offset..)?;
+    let net_name_offset = read_u32(cnrl, 0x08, true)? as usize;
+    let net_name = read_c_string(cnrl.get(net_name_offset..)?, MAX_PROPERTY_CHARS)?;
+    let dev_name_offset = read_u32(cnrl, 0x0C, true).unwrap_or(0) as usize;
+    if dev_name_offset > 0
+        && let Some(dev_name) = cnrl
+            .get(dev_name_offset..)
+            .and_then(|slice| read_c_string(slice, 64))
+    {
+        return Some(format!("{net_name} ({dev_name})"));
+    }
+    Some(net_name)
+}
+
+fn extract_lnk_tracker_machine_id(tail: &[u8]) -> Option<String> {
+    const TRACKER_DATA_BLOCK_SIG: u32 = 0xA000_0003;
+    let mut pos = 0usize;
+    for _ in 0..64 {
+        let block_size = read_u32(tail, pos, true)? as usize;
+        if block_size < 4 {
+            break;
+        }
+        let end = pos.checked_add(block_size)?;
+        let block = tail.get(pos..end)?;
+        if read_u32(block, 4, true) == Some(TRACKER_DATA_BLOCK_SIG)
+            && block.len() >= 0x60
+            && let Some(machine_id) = read_c_string(&block[0x10..0x20], 16)
+        {
+            return Some(machine_id);
+        }
+        pos = end;
+    }
+    None
 }
 
 #[cfg(test)]

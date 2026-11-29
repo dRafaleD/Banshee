@@ -235,3 +235,67 @@ fn lnk_reports_script_hosts_padding_hidden_windows_and_decoy_icons() {
     // Declared strings that run past the end of the file are errors, not panics.
     assert!(inspect_lnk(&file[..file.len() - 10]).is_err());
 }
+
+#[test]
+fn lnk_extracts_file_size_network_share_and_tracker_machine_id() {
+    // HasLinkInfo | HasRelativePath | IsUnicode
+    let flags: u32 = 0x2 | 0x8 | 0x80;
+    let mut file = vec![0_u8; 0x4C];
+    file[..4].copy_from_slice(&0x4C_u32.to_le_bytes());
+    file[4..20].copy_from_slice(&super::LNK_CLSID);
+    file[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
+    file[0x34..0x38].copy_from_slice(&123_456_u32.to_le_bytes());
+
+    // LinkInfo with CommonNetworkRelativeLinkOnly (flag 0x2).
+    let net_share = b"\\\\fileserver\\drop\0";
+    let mut cnrl = vec![0_u8; 0x14];
+    cnrl[0x00..0x04].copy_from_slice(&((0x14 + net_share.len()) as u32).to_le_bytes());
+    cnrl[0x04..0x08].copy_from_slice(&0x2_u32.to_le_bytes());
+    cnrl[0x08..0x0C].copy_from_slice(&0x14_u32.to_le_bytes());
+    cnrl.extend_from_slice(net_share);
+
+    let mut link_info = vec![0_u8; 0x1C];
+    let total_info = 0x1C + cnrl.len();
+    link_info[0x00..0x04].copy_from_slice(&(total_info as u32).to_le_bytes());
+    link_info[0x04..0x08].copy_from_slice(&0x1C_u32.to_le_bytes());
+    link_info[0x08..0x0C].copy_from_slice(&0x2_u32.to_le_bytes()); // CommonNetworkRelativeLinkAndPathSuffix
+    link_info[0x14..0x18].copy_from_slice(&0x1C_u32.to_le_bytes());
+    link_info.extend_from_slice(&cnrl);
+    file.extend_from_slice(&link_info);
+
+    file.extend(lnk_string(r".\payload.exe"));
+
+    // ExtraData: TrackerDataBlock (size = 0x60, sig = 0xA0000003) + TerminalBlock (0x00000000).
+    let mut tracker = vec![0_u8; 0x60];
+    tracker[0x00..0x04].copy_from_slice(&0x60_u32.to_le_bytes());
+    tracker[0x04..0x08].copy_from_slice(&0xA000_0003_u32.to_le_bytes());
+    tracker[0x08..0x0C].copy_from_slice(&0x58_u32.to_le_bytes());
+    tracker[0x10..0x1C].copy_from_slice(b"BUILD-HOST01");
+    file.extend_from_slice(&tracker);
+    file.extend_from_slice(&0_u32.to_le_bytes());
+
+    let report = inspect_lnk(&file).expect("valid lnk with tracker and share");
+    let prop = |name: &str| {
+        report
+            .properties
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.value.as_str())
+    };
+    assert_eq!(prop("Target size (bytes)"), Some("123456"));
+    assert_eq!(prop("Network share"), Some(r"\\fileserver\drop"));
+    assert_eq!(prop("Tracker machine ID"), Some("BUILD-HOST01"));
+    assert!(report.analysis_text().contains("BUILD-HOST01"));
+
+    // Truncated ExtraData after StringData does not panic.
+    let mut truncated = file[..file.len() - 40].to_vec();
+    let partial = inspect_lnk(&truncated).expect("truncated extra data is ignored safely");
+    assert!(
+        partial
+            .properties
+            .iter()
+            .all(|p| p.name != "Tracker machine ID")
+    );
+    truncated.truncate(0x20);
+    assert!(inspect_lnk(&truncated).is_err());
+}

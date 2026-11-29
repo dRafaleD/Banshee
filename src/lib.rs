@@ -973,6 +973,7 @@ pub fn run_with(cli: Cli) -> Result<RunOutcome> {
                     max_entries: args.max_entries,
                     max_depth: args.max_depth,
                     max_tokens: args.max_tokens,
+                    ioc_summary: args.ioc_summary,
                     jobs: usize::from(args.jobs),
                 },
             )?;

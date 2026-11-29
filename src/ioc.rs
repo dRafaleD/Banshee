@@ -269,16 +269,19 @@ pub fn extract(input: &str, options: ExtractOptions) -> IocReport {
 }
 
 pub fn defang(ioc: &Ioc) -> String {
-    match ioc.kind {
-        IocKind::Url => ioc
-            .value
+    defang_value(ioc.kind, &ioc.value)
+}
+
+pub fn defang_value(kind: IocKind, value: &str) -> String {
+    match kind {
+        IocKind::Url => value
             .replace("https://", "hxxps://")
             .replace("http://", "hxxp://")
             .replace('.', "[.]"),
-        IocKind::Domain | IocKind::Ipv4 => ioc.value.replace('.', "[.]"),
-        IocKind::Email => ioc.value.replace('@', "[@]").replace('.', "[.]"),
+        IocKind::Domain | IocKind::Ipv4 => value.replace('.', "[.]"),
+        IocKind::Email => value.replace('@', "[@]").replace('.', "[.]"),
         IocKind::Ipv6 | IocKind::Hash | IocKind::Mac | IocKind::PrivateKey | IocKind::Secret => {
-            ioc.value.clone()
+            value.to_owned()
         }
     }
 }

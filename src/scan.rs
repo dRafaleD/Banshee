@@ -37,6 +37,7 @@ pub struct ScanOptions<'a> {
     pub max_entries: usize,
     pub max_depth: u8,
     pub max_tokens: usize,
+    pub ioc_summary: bool,
     /// Files analyzed concurrently; `0` selects the available parallelism,
     /// capped at [`DEFAULT_MAX_JOBS`]. Output order never depends on it.
     pub jobs: usize,
@@ -55,6 +56,17 @@ pub struct DirectoryScanReport {
     pub filters: ScanFilters,
     pub results: Vec<FileScanResult>,
     pub summary: ScanSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ioc_summary: Option<Vec<ScanIocPivot>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanIocPivot {
+    pub kind: String,
+    pub value: String,
+    pub total_occurrences: u64,
+    pub file_count: usize,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -273,6 +285,12 @@ pub fn scan(root: &Path, options: ScanOptions<'_>) -> Result<DirectoryScanReport
         }
     }
 
+    let ioc_summary = if options.ioc_summary {
+        Some(build_ioc_summary(&results))
+    } else {
+        None
+    };
+
     Ok(DirectoryScanReport {
         schema_version: SCAN_SCHEMA_VERSION,
         root: root.display().to_string(),
@@ -291,7 +309,63 @@ pub fn scan(root: &Path, options: ScanOptions<'_>) -> Result<DirectoryScanReport
         },
         results,
         summary,
+        ioc_summary,
     })
+}
+
+fn build_ioc_summary(results: &[FileScanResult]) -> Vec<ScanIocPivot> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const MAX_PIVOTS: usize = 10_000;
+    const MAX_FILES_PER_PIVOT: usize = 64;
+
+    let mut aggregated: BTreeMap<(String, String), (u64, BTreeSet<String>)> = BTreeMap::new();
+    for item in results {
+        let Some(report) = &item.report else {
+            continue;
+        };
+        for ioc in &report.content_analysis.report.iocs.iocs {
+            if ioc.redacted
+                || matches!(
+                    ioc.kind,
+                    crate::ioc::IocKind::Secret | crate::ioc::IocKind::PrivateKey
+                )
+            {
+                continue;
+            }
+            let key = (ioc.kind.to_string(), ioc.value.clone());
+            if !aggregated.contains_key(&key) && aggregated.len() >= MAX_PIVOTS {
+                continue;
+            }
+            let entry = aggregated
+                .entry(key)
+                .or_insert_with(|| (0, BTreeSet::new()));
+            entry.0 = entry.0.saturating_add(ioc.occurrences as u64);
+            if entry.1.len() < MAX_FILES_PER_PIVOT {
+                entry.1.insert(item.path.clone());
+            }
+        }
+    }
+
+    let mut pivots: Vec<ScanIocPivot> = aggregated
+        .into_iter()
+        .map(|((kind, value), (total_occurrences, files))| ScanIocPivot {
+            kind,
+            value,
+            total_occurrences,
+            file_count: files.len(),
+            files: files.into_iter().collect(),
+        })
+        .collect();
+    pivots.sort_by(|left, right| {
+        right
+            .file_count
+            .cmp(&left.file_count)
+            .then_with(|| right.total_occurrences.cmp(&left.total_occurrences))
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.value.cmp(&right.value))
+    });
+    pivots
 }
 
 fn discover(
@@ -743,6 +817,29 @@ fn write_text(output: &mut dyn Write, report: &DirectoryScanReport) -> Result<()
     }
     if report.summary.traversal_entry_limit_reached {
         writeln!(output, "Traversal entry safety limit reached")?;
+    }
+    if let Some(pivots) = &report.ioc_summary {
+        writeln!(
+            output,
+            "IOC summary: {} unique non-redacted IOC(s)",
+            pivots.len()
+        )?;
+        for pivot in pivots {
+            writeln!(
+                output,
+                "  {}\t{}\tfiles={}\toccurrences={}\t[{}]",
+                pivot.kind,
+                crate::output::terminal_safe(&pivot.value),
+                pivot.file_count,
+                pivot.total_occurrences,
+                pivot
+                    .files
+                    .iter()
+                    .map(|path| crate::output::terminal_safe(path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
+        }
     }
     Ok(())
 }

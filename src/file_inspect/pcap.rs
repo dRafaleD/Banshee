@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use md5::Md5;
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -394,32 +396,247 @@ fn http_request(payload: &[u8]) -> Option<(String, String)> {
     (!host.is_empty() && host.len() <= 255).then_some((host, path))
 }
 
-/// Server name from a TLS ClientHello at the start of a payload.
-fn tls_server_name(payload: &[u8]) -> Option<String> {
+struct TlsClientHello {
+    sni: Option<String>,
+    alpn: Option<String>,
+    ja3: String,
+    ja4: String,
+}
+
+fn is_grease(value: u16) -> bool {
+    (value & 0x0F0F) == 0x0A0A && (value >> 8) == (value & 0xFF)
+}
+
+fn sha256_prefix_12(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn md5_hex(input: &str) -> String {
+    let digest = Md5::digest(input.as_bytes());
+    let mut out = String::with_capacity(32);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Server name, ALPN, JA3, and JA4 fingerprints from a TLS ClientHello payload.
+fn tls_client_hello(payload: &[u8]) -> Option<TlsClientHello> {
     if payload.first() != Some(&0x16) || payload.get(1) != Some(&3) || payload.get(5) != Some(&1) {
         return None;
     }
+    let legacy_version = be16(payload, 9)?;
     let mut position = 5 + 4 + 2 + 32;
     position += 1 + usize::from(*payload.get(position)?);
-    position += 2 + usize::from(be16(payload, position)?);
-    position += 1 + usize::from(*payload.get(position)?);
-    let end = (position + 2 + usize::from(be16(payload, position)?)).min(payload.len());
+
+    let cipher_len = usize::from(be16(payload, position)?);
     position += 2;
+    let cipher_bytes = payload.get(position..position.checked_add(cipher_len)?)?;
+    if cipher_bytes.len() % 2 != 0 {
+        return None;
+    }
+    let ciphers: Vec<u16> = cipher_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_be_bytes(*chunk))
+        .filter(|value| !is_grease(*value))
+        .collect();
+    position += cipher_len;
+
+    position += 1 + usize::from(*payload.get(position)?);
+    let ext_len = usize::from(be16(payload, position)?);
+    let end = position.checked_add(2 + ext_len)?.min(payload.len());
+    position += 2;
+
+    let mut sni: Option<String> = None;
+    let mut alpn: Option<String> = None;
+    let mut extensions = Vec::new();
+    let mut curves = Vec::new();
+    let mut point_formats = Vec::new();
+    let mut sig_algs = Vec::new();
+    let mut supported_version: Option<u16> = None;
+
     while position + 4 <= end {
         let kind = be16(payload, position)?;
         let length = usize::from(be16(payload, position + 2)?);
         let body = payload.get(position + 4..position + 4 + length)?;
-        if kind == 0 && body.get(2) == Some(&0) {
-            let name_length = usize::from(be16(body, 3)?);
-            let name = body.get(5..5 + name_length)?;
-            return name
-                .iter()
-                .all(|byte| byte.is_ascii_graphic())
-                .then(|| String::from_utf8_lossy(name).to_ascii_lowercase());
+        if !is_grease(kind) {
+            extensions.push(kind);
+            match kind {
+                // Server Name Indication
+                0x0000 if sni.is_none() && body.get(2) == Some(&0) => {
+                    if let Some(name_length) = be16(body, 3).map(usize::from)
+                        && let Some(name) = body.get(5..5 + name_length)
+                        && name.iter().all(|byte| byte.is_ascii_graphic())
+                    {
+                        sni = Some(String::from_utf8_lossy(name).to_ascii_lowercase());
+                    }
+                }
+                // Elliptic Curves / Supported Groups
+                0x000A => {
+                    if let Some(list_len) = be16(body, 0).map(usize::from)
+                        && let Some(list) = body.get(2..2 + list_len)
+                    {
+                        for chunk in list.as_chunks::<2>().0 {
+                            let group = u16::from_be_bytes(*chunk);
+                            if !is_grease(group) {
+                                curves.push(group);
+                            }
+                        }
+                    }
+                }
+                // EC Point Formats
+                0x000B => {
+                    if let Some(&count) = body.first()
+                        && let Some(formats) = body.get(1..1 + usize::from(count))
+                    {
+                        point_formats.extend_from_slice(formats);
+                    }
+                }
+                // Signature Algorithms
+                0x000D => {
+                    if let Some(list_len) = be16(body, 0).map(usize::from)
+                        && let Some(list) = body.get(2..2 + list_len)
+                    {
+                        for chunk in list.as_chunks::<2>().0 {
+                            sig_algs.push(u16::from_be_bytes(*chunk));
+                        }
+                    }
+                }
+                // Application-Layer Protocol Negotiation
+                0x0010 if alpn.is_none() => {
+                    if let Some(list_len) = be16(body, 0).map(usize::from)
+                        && let Some(list) = body.get(2..2 + list_len)
+                        && let Some(&proto_len) = list.first()
+                        && let Some(proto) = list.get(1..1 + usize::from(proto_len))
+                        && proto.iter().all(|byte| byte.is_ascii_graphic())
+                    {
+                        alpn = Some(String::from_utf8_lossy(proto).into_owned());
+                    }
+                }
+                // Supported Versions
+                0x002B => {
+                    if let Some(&list_len) = body.first()
+                        && let Some(list) = body.get(1..1 + usize::from(list_len))
+                    {
+                        for chunk in list.as_chunks::<2>().0 {
+                            let ver = u16::from_be_bytes(*chunk);
+                            if !is_grease(ver) && supported_version.is_none_or(|cur| ver > cur) {
+                                supported_version = Some(ver);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         position += 4 + length;
     }
-    None
+
+    let join_dec = |values: &[u16]| -> String {
+        values
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join("-")
+    };
+    let point_str = point_formats
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join("-");
+    let ja3_raw = format!(
+        "{legacy_version},{},{},{},{point_str}",
+        join_dec(&ciphers),
+        join_dec(&extensions),
+        join_dec(&curves)
+    );
+    let ja3 = md5_hex(&ja3_raw);
+
+    let ja4_ver = match supported_version.unwrap_or(legacy_version) {
+        0x0304 => "13",
+        0x0303 => "12",
+        0x0302 => "11",
+        0x0301 => "10",
+        0x0300 => "s3",
+        _ => "00",
+    };
+    let sni_flag = if sni.is_some() { 'd' } else { 'i' };
+    let cipher_count = ciphers.len().min(99);
+    let ext_count = extensions.len().min(99);
+    let alpn_code = alpn
+        .as_deref()
+        .and_then(|value| {
+            let bytes = value.as_bytes();
+            let first = *bytes.first()?;
+            let last = *bytes.last()?;
+            (first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric())
+                .then(|| format!("{}{}", first as char, last as char))
+        })
+        .unwrap_or_else(|| "00".to_owned());
+
+    let mut sorted_ciphers = ciphers.clone();
+    sorted_ciphers.sort_unstable();
+    let ja4_b = if sorted_ciphers.is_empty() {
+        "000000000000".to_owned()
+    } else {
+        let joined = sorted_ciphers
+            .iter()
+            .map(|c| format!("{c:04x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        sha256_prefix_12(&joined)
+    };
+
+    let mut sorted_exts: Vec<u16> = extensions
+        .iter()
+        .copied()
+        .filter(|ext| !matches!(*ext, 0x0000 | 0x0010))
+        .collect();
+    sorted_exts.sort_unstable();
+    let exts_csv = sorted_exts
+        .iter()
+        .map(|ext| format!("{ext:04x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ja4_c_input = if exts_csv.is_empty() && sig_algs.is_empty() {
+        String::new()
+    } else if sig_algs.is_empty() {
+        exts_csv
+    } else {
+        let sigs_csv = sig_algs
+            .iter()
+            .map(|sig| format!("{sig:04x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        if exts_csv.is_empty() {
+            sigs_csv
+        } else {
+            format!("{exts_csv}_{sigs_csv}")
+        }
+    };
+    let ja4_c = if ja4_c_input.is_empty() {
+        "000000000000".to_owned()
+    } else {
+        sha256_prefix_12(&ja4_c_input)
+    };
+    let ja4 =
+        format!("t{ja4_ver}{sni_flag}{cipher_count:02}{ext_count:02}{alpn_code}_{ja4_b}_{ja4_c}");
+
+    Some(TlsClientHello {
+        sni,
+        alpn,
+        ja3,
+        ja4,
+    })
 }
 
 fn link_name(link: u32) -> String {
@@ -503,6 +720,9 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
     let mut dns = Counter::<String>::new();
     let mut http_hosts = Counter::<String>::new();
     let mut sni = Counter::<String>::new();
+    let mut ja3 = Counter::<String>::new();
+    let mut ja4 = Counter::<String>::new();
+    let mut alpn = Counter::<String>::new();
     let mut addresses = BTreeSet::<IpAddr>::new();
     let mut urls = BTreeSet::<String>::new();
     let mut raw_ip_http = BTreeSet::<String>::new();
@@ -559,8 +779,15 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
                     urls.insert(url);
                 }
                 http_hosts.add(host);
-            } else if let Some(name) = tls_server_name(segment.payload) {
-                sni.add(name);
+            } else if let Some(hello) = tls_client_hello(segment.payload) {
+                if let Some(name) = hello.sni {
+                    sni.add(name);
+                }
+                if let Some(proto) = hello.alpn {
+                    alpn.add(proto);
+                }
+                ja3.add(hello.ja3);
+                ja4.add(hello.ja4);
             }
         }
         true
@@ -624,6 +851,9 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
         ("DNS queries", &dns),
         ("HTTP hosts", &http_hosts),
         ("TLS server names", &sni),
+        ("TLS ALPN protocols", &alpn),
+        ("TLS JA3 fingerprints", &ja3),
+        ("TLS JA4 fingerprints", &ja4),
     ] {
         if counter.counts.is_empty() {
             continue;
@@ -868,5 +1098,77 @@ mod tests {
         let report = inspect(&garbage);
         assert_eq!(property(&report, "Packets"), "0");
         assert!(!is_pcap(b"GIF89a"));
+    }
+
+    #[test]
+    fn extracts_tls_ja3_ja4_and_alpn_with_grease_filtering() {
+        let sni_name = b"c2.tls.example";
+        let mut sni_ext = Vec::new();
+        sni_ext.extend(((sni_name.len() + 3) as u16).to_be_bytes());
+        sni_ext.push(0);
+        sni_ext.extend((sni_name.len() as u16).to_be_bytes());
+        sni_ext.extend(sni_name);
+
+        let mut alpn_ext = Vec::new();
+        alpn_ext.extend(3_u16.to_be_bytes());
+        alpn_ext.push(2);
+        alpn_ext.extend(b"h2");
+
+        let mut extensions = Vec::new();
+        // GREASE extension 0x1A1A (ignored in JA3/JA4)
+        extensions.extend([0x1A, 0x1A, 0, 0]);
+        // SNI (0x0000)
+        extensions.extend(0x0000_u16.to_be_bytes());
+        extensions.extend((sni_ext.len() as u16).to_be_bytes());
+        extensions.extend(&sni_ext);
+        // ALPN (0x0010)
+        extensions.extend(0x0010_u16.to_be_bytes());
+        extensions.extend((alpn_ext.len() as u16).to_be_bytes());
+        extensions.extend(&alpn_ext);
+        // Supported groups (0x000A): GREASE + x25519 (0x001D)
+        extensions.extend([0x00, 0x0A, 0x00, 0x06, 0x00, 0x04, 0x2A, 0x2A, 0x00, 0x1D]);
+        // EC point formats (0x000B): uncompressed (0)
+        extensions.extend([0x00, 0x0B, 0x00, 0x02, 0x01, 0x00]);
+        // Signature algorithms (0x000D): ecdsa_secp256r1_sha256 (0x0403)
+        extensions.extend([0x00, 0x0D, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03]);
+        // Supported versions (0x002B): GREASE + TLS 1.3 (0x0304)
+        extensions.extend([0x00, 0x2B, 0x00, 0x05, 0x04, 0x3A, 0x3A, 0x03, 0x04]);
+
+        let mut hello = vec![3, 3];
+        hello.extend([0; 32]);
+        // session id len = 0, cipher suites len = 4 (GREASE 0x0A0A + 0x1301)
+        hello.extend([0, 0, 4, 0x0A, 0x0A, 0x13, 0x01, 1, 0]);
+        hello.extend((extensions.len() as u16).to_be_bytes());
+        hello.extend(extensions);
+
+        let mut handshake = vec![1, 0];
+        handshake.extend((hello.len() as u16).to_be_bytes());
+        handshake.extend(hello);
+        let mut record = vec![0x16, 3, 1];
+        record.extend((handshake.len() as u16).to_be_bytes());
+        record.extend(handshake);
+
+        let frame = ethernet(&ipv4_tcp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (51000, 443),
+            &record,
+        ));
+        let report = inspect(&classic(&[frame]));
+        assert_eq!(property(&report, "TLS server names"), "c2.tls.example x1");
+        assert_eq!(property(&report, "TLS ALPN protocols"), "h2 x1");
+
+        // JA3 string: 771,4865,0-16-10-11-13-43,29,0
+        let ja3_prop = property(&report, "TLS JA3 fingerprints");
+        assert!(ja3_prop.ends_with(" x1"));
+        assert_eq!(ja3_prop.trim_end_matches(" x1").len(), 32);
+
+        // JA4 prefix: t13d0106h2_..._...
+        let ja4_prop = property(&report, "TLS JA4 fingerprints");
+        assert!(ja4_prop.starts_with("t13d0106h2_"), "{ja4_prop}");
+        let parts: Vec<&str> = ja4_prop.trim_end_matches(" x1").split('_').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1].len(), 12);
+        assert_eq!(parts[2].len(), 12);
     }
 }

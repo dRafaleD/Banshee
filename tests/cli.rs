@@ -1887,3 +1887,97 @@ fn behavior_extracts_network_iocs_from_vespdex_reports_with_event_positions() {
 
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
+
+#[test]
+fn export_defanged_and_scan_ioc_summary_work_standalone() {
+    let directory = temp_fixture("banshee-defang-pivot");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir(&directory).expect("create fixture dir");
+
+    let file_a = directory.join("a.txt");
+    let file_b = directory.join("b.txt");
+    std::fs::write(
+        &file_a,
+        "beacon https://c2.example.invalid/stage\nbackup 203.0.113.5\n",
+    )
+    .expect("write a");
+    std::fs::write(
+        &file_b,
+        "secondary 203.0.113.5\napi_key=super-secret-pivot-token-999999\n",
+    )
+    .expect("write b");
+
+    // 1) Cross-file `scan --ioc-summary` in JSON and text modes (skipping redacted secrets).
+    let json_scan = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["scan"])
+        .arg(&directory)
+        .args(["--ioc-summary", "--format", "json"])
+        .output()
+        .expect("scan json");
+    assert!(
+        json_scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_scan.stderr)
+    );
+    let parsed_scan: serde_json::Value =
+        serde_json::from_slice(&json_scan.stdout).expect("scan JSON");
+    let pivots = parsed_scan["ioc_summary"]
+        .as_array()
+        .expect("ioc_summary array");
+    assert!(!pivots.iter().any(|p| p["kind"] == "secret"));
+    let shared_ip = pivots
+        .iter()
+        .find(|p| p["value"] == "203.0.113.5")
+        .expect("shared IP pivot");
+    assert_eq!(shared_ip["file_count"], 2);
+    assert_eq!(shared_ip["total_occurrences"], 2);
+
+    let text_scan = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["scan"])
+        .arg(&directory)
+        .args(["--ioc-summary"])
+        .output()
+        .expect("scan text");
+    assert!(text_scan.status.success());
+    let text_out = String::from_utf8_lossy(&text_scan.stdout);
+    assert!(text_out.contains("IOC summary:"), "{text_out}");
+    assert!(text_out.contains("files=2"), "{text_out}");
+
+    // 2) `export --format defanged` from a report JSON.
+    let report_path = directory.join("a-report.json");
+    let rep = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["report"])
+        .arg(&file_a)
+        .args(["--format", "json"])
+        .output()
+        .expect("report json");
+    assert!(rep.status.success());
+    std::fs::write(&report_path, &rep.stdout).expect("write report json");
+
+    let defanged = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["export"])
+        .arg(&report_path)
+        .args(["--format", "defanged"])
+        .output()
+        .expect("export defanged");
+    assert!(
+        defanged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&defanged.stderr)
+    );
+    let defanged_text = String::from_utf8_lossy(&defanged.stdout);
+    assert!(
+        defanged_text.contains("hxxps://c2[.]example[.]invalid/stage"),
+        "{defanged_text}"
+    );
+    assert!(
+        defanged_text.contains("203[.]0[.]113[.]5"),
+        "{defanged_text}"
+    );
+
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}

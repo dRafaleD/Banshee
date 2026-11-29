@@ -29,6 +29,8 @@ pub enum ExportFormat {
     Misp,
     /// Comma-separated type,value,occurrences rows
     Csv,
+    /// Defanged plain-text IOC list grouped by indicator type
+    Defanged,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,6 +90,18 @@ impl ObservableKind {
         }
     }
 
+    const fn ioc_kind(self) -> crate::ioc::IocKind {
+        match self {
+            Self::Domain => crate::ioc::IocKind::Domain,
+            Self::Email => crate::ioc::IocKind::Email,
+            Self::Ipv4 => crate::ioc::IocKind::Ipv4,
+            Self::Ipv6 => crate::ioc::IocKind::Ipv6,
+            Self::Mac => crate::ioc::IocKind::Mac,
+            Self::Url => crate::ioc::IocKind::Url,
+            Self::Md5 | Self::Sha1 | Self::Sha256 | Self::Sha512 => crate::ioc::IocKind::Hash,
+        }
+    }
+
     const fn hash_algorithm(self) -> Option<&'static str> {
         match self {
             Self::Md5 => Some("MD5"),
@@ -143,6 +157,7 @@ pub fn export(path: &Path, format: ExportFormat, output: &mut dyn Write) -> Resu
             writeln!(output)?;
         }
         ExportFormat::Csv => write_csv(output, &data)?,
+        ExportFormat::Defanged => write_defanged(output, &data)?,
     }
     Ok(data.summary)
 }
@@ -503,6 +518,45 @@ fn write_csv(output: &mut dyn Write, data: &ExportData) -> Result<()> {
     Ok(())
 }
 
+fn write_defanged(output: &mut dyn Write, data: &ExportData) -> Result<()> {
+    writeln!(
+        output,
+        "Sample: {}",
+        crate::output::terminal_safe(&data.sample.name)
+    )?;
+    for (label, digest) in [
+        ("MD5", &data.sample.md5),
+        ("SHA-1", &data.sample.sha1),
+        ("SHA-256", &data.sample.sha256),
+    ] {
+        if !digest.is_empty() {
+            writeln!(output, "{label}: {digest}")?;
+        }
+    }
+    if data.observables.is_empty() {
+        writeln!(output, "No exportable observables found.")?;
+        return Ok(());
+    }
+    let mut current_group: Option<&str> = None;
+    for observable in &data.observables {
+        let group = observable.kind.csv_type();
+        if current_group != Some(group) {
+            writeln!(output, "\n[{group}]")?;
+            current_group = Some(group);
+        }
+        let safe_value = crate::output::terminal_safe(&crate::ioc::defang_value(
+            observable.kind.ioc_kind(),
+            &observable.value,
+        ));
+        if observable.occurrences > 1 {
+            writeln!(output, "{safe_value}\tx{}", observable.occurrences)?;
+        } else {
+            writeln!(output, "{safe_value}")?;
+        }
+    }
+    Ok(())
+}
+
 /// Quotes CSV fields and neutralizes spreadsheet formula prefixes.
 pub(crate) fn csv_field(value: &str) -> String {
     let guarded = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
@@ -740,6 +794,24 @@ mod tests {
             timestamp.len(),
             "2026-10-13T00:00:00.000Z".len(),
             "{timestamp}"
+        );
+    }
+
+    #[test]
+    fn defanged_export_groups_by_type_and_defangs_urls_domains_and_ips() {
+        let data = super::collect(&sample_report()).expect("collect");
+        let mut output = Vec::new();
+        super::write_defanged(&mut output, &data).expect("defanged");
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("[domain]\na[.]example[.]test"), "{text}");
+        assert!(
+            text.contains("[url]\nhxxp://b[.]example[.]test/\tx2"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "SHA-256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            )
         );
     }
 }
