@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod attack;
 pub mod banner;
 pub mod batch;
+pub mod behavior;
 pub mod cert;
 pub mod cli;
 pub mod codec;
@@ -271,6 +272,26 @@ pub fn run_with(cli: Cli) -> Result<RunOutcome> {
                 args.defang,
                 args.summary,
             )?;
+        }
+        Command::Behavior(args) => {
+            let input_path =
+                behavior::resolve_input_path(args.path.as_deref(), args.file.as_deref())?;
+            let format = args.format.unwrap_or(if args.defang {
+                output::OutputFormat::Text
+            } else {
+                output::OutputFormat::Json
+            });
+            let report = behavior::analyze_file(behavior::BehaviorExtractConfig {
+                path: input_path,
+                allowlist: &ioc::PatternList::from_files(&args.allowlist)?,
+                denylist: &ioc::PatternList::from_files(&args.denylist)?,
+                sort: args.sort,
+                max_locations: args.max_locations,
+                max_matches: args.max_matches,
+                defanged: args.defang && format == output::OutputFormat::Text,
+            })?;
+            has_findings |= report.observables.total > 0;
+            behavior::print_report(&report, format, args.defang, args.summary)?;
         }
         Command::Hash(args) => match args.command {
             HashCommand::Calculate(args) => {

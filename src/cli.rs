@@ -188,6 +188,8 @@ pub enum Command {
     Export(ExportArgs),
     /// Merge timestamps from local files into one sorted case timeline
     Timeline(TimelineArgs),
+    /// Extract network indicators from a VespDex behavior report or capture JSON
+    Behavior(BehaviorArgs),
     /// Encode text using a selected format
     Encode(EncodeArgs),
     /// Decode data using a selected format
@@ -374,6 +376,53 @@ pub struct ExtractArgs {
     /// Reveal full secret candidates in output and context (unsafe for sharing)
     #[arg(long)]
     pub reveal_secrets: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BehaviorArgs {
+    /// VespDex behavior report or capture JSON path
+    #[arg(value_name = "PATH", required_unless_present = "file")]
+    pub path: Option<PathBuf>,
+
+    /// Read the VespDex behavior report or capture JSON from this path
+    #[arg(short, long, value_name = "PATH", conflicts_with = "path")]
+    pub file: Option<PathBuf>,
+
+    /// Suppress IOCs matching entries in a local known-safe list; supports * wildcards
+    #[arg(long, value_name = "PATH")]
+    pub allowlist: Vec<PathBuf>,
+
+    /// When present, keep only IOCs matching entries in a local list; supports * wildcards
+    #[arg(long, value_name = "PATH")]
+    pub denylist: Vec<PathBuf>,
+
+    /// Sort unique IOCs by kind, normalized value, or descending occurrence count
+    #[arg(long, value_enum, default_value_t = crate::ioc::IocSort::Kind)]
+    pub sort: crate::ioc::IocSort,
+
+    /// Include a unique/total-occurrence summary in text output
+    #[arg(long)]
+    pub summary: bool,
+
+    /// Emit machine-readable JSON (default for `behavior`)
+    #[arg(long, conflicts_with_all = ["defang", "format"])]
+    pub json: bool,
+
+    /// Output format for structured results (defaults to JSON)
+    #[arg(long, value_enum, conflicts_with_all = ["json", "defang"])]
+    pub format: Option<crate::output::OutputFormat>,
+
+    /// Defang text output for safer sharing (switches default output to text)
+    #[arg(long)]
+    pub defang: bool,
+
+    /// Maximum recorded event locations per unique IOC
+    #[arg(long, default_value_t = 20, value_parser = parse_locations)]
+    pub max_locations: usize,
+
+    /// Maximum total candidate matches inspected per event
+    #[arg(long, default_value_t = 10_000, value_parser = parse_matches)]
+    pub max_matches: usize,
 }
 
 #[derive(Debug, Args)]

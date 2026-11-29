@@ -75,8 +75,9 @@ const CATEGORIES: &[Category] = &[
         key_tr: "vaka",
         title: "CASE WORK",
         title_tr: "VAKA ÇALIŞMASI",
-        commands: &["evidence", "diff", "export", "timeline"],
+        commands: &["behavior", "evidence", "diff", "export", "timeline"],
         examples: &[
+            "behavior behavior.json",
             "evidence verify case-evidence",
             "timeline ./case-files --recursive",
         ],
@@ -213,6 +214,9 @@ fn describe_turkish(name: &str) -> &'static str {
         "export" => "Kayıtlı rapor gözlemlerini STIX 2.1, MISP veya CSV olarak dışa aktar",
         "timeline" => {
             "Yerel dosyalardaki zaman damgalarını sıralı bir vaka zaman çizelgesinde birleştir"
+        }
+        "behavior" => {
+            "VespDex davranış raporu veya capture JSON içinden ağ göstergelerini (IOC) çıkar"
         }
         "doctor" => "Yerel kurulumu çevrimdışı kontrol et (kodekler, veri, PATH, geçici dizin)",
         "banner" => "Banshee ASCII afişini ve maske amblemini yazdır",

@@ -1,0 +1,294 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::ioc::{self, ExtractOptions, Ioc, IocKind, IocReport, IocSort, PatternList, defang};
+use crate::output::{self, OutputFormat};
+
+const MAX_BEHAVIOR_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BEHAVIOR_EVENTS: usize = 2_000;
+const BEHAVIOR_REPORT_KIND: &str = "asphdex-behavior-report";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BehaviorInputDocument {
+    kind: Option<String>,
+    schema_version: u32,
+    case_id: String,
+    sample_sha256: String,
+    source: String,
+    events: Vec<BehaviorInputEvent>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BehaviorInputEvent {
+    kind: String,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BehaviorIndicatorsReport {
+    pub kind: &'static str,
+    pub schema_version: u32,
+    pub case_id: String,
+    pub sample_sha256: String,
+    pub source: String,
+    pub event_count: usize,
+    pub network_event_count: usize,
+    pub observables: IocReport,
+}
+
+pub struct BehaviorExtractConfig<'a> {
+    pub path: &'a Path,
+    pub allowlist: &'a PatternList,
+    pub denylist: &'a PatternList,
+    pub sort: IocSort,
+    pub max_locations: usize,
+    pub max_matches: usize,
+    pub defanged: bool,
+}
+
+pub fn analyze_file(config: BehaviorExtractConfig<'_>) -> Result<BehaviorIndicatorsReport> {
+    let raw = crate::input::read_regular_text_file_limited(
+        config.path,
+        MAX_BEHAVIOR_BYTES,
+        "behavior report",
+    )?;
+    analyze_str(&raw, config)
+}
+
+pub fn analyze_str(
+    json_text: &str,
+    config: BehaviorExtractConfig<'_>,
+) -> Result<BehaviorIndicatorsReport> {
+    let doc: BehaviorInputDocument =
+        serde_json::from_str(json_text).context("invalid behavior report or capture JSON")?;
+
+    ensure!(
+        doc.schema_version == 1,
+        "unsupported behavior schema version: {}",
+        doc.schema_version
+    );
+    if let Some(kind) = &doc.kind {
+        ensure!(
+            kind == BEHAVIOR_REPORT_KIND,
+            "unsupported behavior report kind '{kind}'"
+        );
+    }
+    let sample_sha256 = doc.sample_sha256.trim().to_ascii_lowercase();
+    ensure!(
+        sample_sha256.len() == 64 && sample_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid sampleSha256 in behavior input"
+    );
+    ensure!(
+        doc.events.len() <= MAX_BEHAVIOR_EVENTS,
+        "behavior event count {} exceeds {MAX_BEHAVIOR_EVENTS} limit",
+        doc.events.len()
+    );
+
+    let source_display = config.path.display().to_string();
+    let event_count = doc.events.len();
+    let mut network_event_count = 0usize;
+    let mut merged: BTreeMap<(IocKind, String), Ioc> = BTreeMap::new();
+    let mut seen_event_locs: HashSet<(IocKind, String, usize)> = HashSet::new();
+    let mut match_limit_reached = false;
+
+    for (idx, event) in doc.events.iter().enumerate() {
+        let is_network = matches!(event.kind.as_str(), "network-connection" | "dns-query");
+        if !is_network {
+            continue;
+        }
+        network_event_count += 1;
+        let one_based_pos = idx + 1;
+        let opts = ExtractOptions {
+            include_ip: true,
+            include_domain: true,
+            include_url: true,
+            allowlist: config.allowlist.clone(),
+            denylist: config.denylist.clone(),
+            sort: IocSort::Kind,
+            source: source_display.clone(),
+            max_locations: config.max_locations,
+            max_matches: config.max_matches,
+            ..Default::default()
+        };
+        let sub = ioc::extract(&event.detail, opts);
+        match_limit_reached |= sub.match_limit_reached;
+
+        for mut ioc_item in sub.iocs {
+            if !matches!(
+                ioc_item.kind,
+                IocKind::Domain | IocKind::Ipv4 | IocKind::Ipv6 | IocKind::Url
+            ) {
+                continue;
+            }
+            if config.defanged {
+                ioc_item.value = defang(&ioc_item);
+            }
+            let first_col = ioc_item.first_column;
+            for loc in &mut ioc_item.locations {
+                loc.line = one_based_pos;
+            }
+            let key = (ioc_item.kind, ioc_item.value.clone());
+            match merged.get_mut(&key) {
+                Some(existing) => {
+                    existing.occurrences += ioc_item.occurrences;
+                    existing.last_line = Some(one_based_pos);
+                    for loc in ioc_item.locations {
+                        if seen_event_locs.insert((key.0, key.1.clone(), loc.line)) {
+                            if existing.locations.len() < config.max_locations {
+                                existing.locations.push(loc);
+                            } else {
+                                existing.locations_truncated = true;
+                            }
+                        }
+                    }
+                    if ioc_item.locations_truncated {
+                        existing.locations_truncated = true;
+                    }
+                }
+                None => {
+                    ioc_item.first_line = Some(one_based_pos);
+                    ioc_item.last_line = Some(one_based_pos);
+                    ioc_item.first_column = first_col;
+                    for loc in &ioc_item.locations {
+                        seen_event_locs.insert((key.0, key.1.clone(), loc.line));
+                    }
+                    merged.insert(key, ioc_item);
+                }
+            }
+        }
+    }
+
+    let mut iocs: Vec<Ioc> = merged.into_values().collect();
+    match config.sort {
+        IocSort::Kind => {}
+        IocSort::Value => iocs.sort_by(|l, r| l.value.cmp(&r.value).then(l.kind.cmp(&r.kind))),
+        IocSort::Count => iocs.sort_by(|l, r| {
+            r.occurrences
+                .cmp(&l.occurrences)
+                .then(l.kind.cmp(&r.kind))
+                .then(l.value.cmp(&r.value))
+        }),
+    }
+    let total_occurrences = iocs.iter().map(|i| i.occurrences).sum();
+    let total = iocs.len();
+
+    Ok(BehaviorIndicatorsReport {
+        kind: "banshee-behavior-indicators",
+        schema_version: 1,
+        case_id: doc.case_id,
+        sample_sha256,
+        source: doc.source,
+        event_count,
+        network_event_count,
+        observables: IocReport {
+            input_bytes: json_text.len(),
+            source: source_display,
+            positions_available: true,
+            total,
+            total_occurrences,
+            match_limit_reached,
+            iocs,
+        },
+    })
+}
+
+pub fn print_report(
+    report: &BehaviorIndicatorsReport,
+    format: OutputFormat,
+    defanged: bool,
+    summary: bool,
+) -> Result<()> {
+    match format {
+        OutputFormat::Json => output::with_output(|out| {
+            serde_json::to_writer_pretty(&mut *out, report)
+                .context("failed to serialize behavior indicators report")?;
+            writeln!(out)?;
+            Ok(())
+        }),
+        OutputFormat::Text | OutputFormat::Jsonl | OutputFormat::Csv => {
+            if matches!(format, OutputFormat::Text) && summary {
+                output::with_output(|out| {
+                    writeln!(
+                        out,
+                        "Behavior sample: {} | events={} network_events={} | iocs={}",
+                        report.sample_sha256,
+                        report.event_count,
+                        report.network_event_count,
+                        report.observables.total
+                    )?;
+                    Ok(())
+                })?;
+            }
+            output::print_ioc_report(&report.observables, format, defanged, summary)
+        }
+    }
+}
+
+pub fn resolve_input_path<'a>(
+    positional: Option<&'a Path>,
+    file_flag: Option<&'a Path>,
+) -> Result<&'a Path> {
+    if let Some(p) = positional.or(file_flag) {
+        return Ok(p);
+    }
+    bail!("a VespDex behavior report or capture JSON path is required");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_network_observables_with_one_based_event_positions_only() {
+        let sha = "a".repeat(64);
+        let doc = serde_json::json!({
+            "kind": "asphdex-behavior-report",
+            "schemaVersion": 1,
+            "caseId": "ecosystem-001",
+            "sampleSha256": sha,
+            "source": "synthetic-ecosystem",
+            "events": [
+                { "timestamp": "2026-11-21T10:00:00Z", "kind": "file-write", "detail": "ignored.example.org" },
+                { "timestamp": "2026-11-21T10:00:01Z", "kind": "dns-query", "detail": "example.org" },
+                { "timestamp": "2026-11-21T10:00:02Z", "kind": "network-connection", "detail": "192.0.2.1" }
+            ]
+        })
+        .to_string();
+
+        let rep = analyze_str(
+            &doc,
+            BehaviorExtractConfig {
+                path: Path::new("report.json"),
+                allowlist: &PatternList::default(),
+                denylist: &PatternList::default(),
+                sort: IocSort::Kind,
+                max_locations: 20,
+                max_matches: 10_000,
+                defanged: false,
+            },
+        )
+        .expect("behavior extract");
+
+        assert_eq!(rep.sample_sha256, sha);
+        assert_eq!(rep.event_count, 3);
+        assert_eq!(rep.network_event_count, 2);
+        let pairs: Vec<(String, Option<usize>)> = rep
+            .observables
+            .iocs
+            .iter()
+            .map(|i| (i.value.clone(), i.first_line))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("example.org".to_string(), Some(2)),
+                ("192.0.2.1".to_string(), Some(3)),
+            ]
+        );
+    }
+}

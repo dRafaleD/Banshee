@@ -1784,3 +1784,61 @@ fn report_and_scan_emit_sarif_logs() {
 
     std::fs::remove_dir_all(directory).expect("remove fixture");
 }
+
+#[test]
+fn behavior_extracts_network_iocs_from_vespdex_reports_with_event_positions() {
+    let directory = std::env::temp_dir().join(format!("banshee-behavior-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("create temp dir");
+    let sha = "a".repeat(64);
+    let report_path = directory.join("behavior.json");
+    std::fs::write(
+        &report_path,
+        serde_json::to_vec(&json!({
+            "kind": "asphdex-behavior-report",
+            "schemaVersion": 1,
+            "caseId": "ecosystem-test-01",
+            "sampleSha256": sha,
+            "source": "vespdex",
+            "events": [
+                { "timestamp": "2026-11-29T10:00:00Z", "kind": "file-write", "detail": "ignored.example.org" },
+                { "timestamp": "2026-11-29T10:00:01Z", "kind": "dns-query", "detail": "example.org" },
+                { "timestamp": "2026-11-29T10:00:02Z", "kind": "network-connection", "detail": "192.0.2.1" }
+            ]
+        }))
+        .expect("serialize behavior"),
+    )
+    .expect("write behavior");
+
+    let output = Command::cargo_bin("banshee")
+        .expect("binary")
+        .arg("behavior")
+        .arg(&report_path)
+        .output()
+        .expect("run behavior");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("behavior JSON");
+    assert_eq!(parsed["sample_sha256"], sha);
+    assert_eq!(parsed["event_count"], 3);
+    let mut pairs: Vec<(String, u64)> = parsed["observables"]["iocs"]
+        .as_array()
+        .expect("iocs")
+        .iter()
+        .map(|i| {
+            (
+                i["value"].as_str().unwrap().to_string(),
+                i["first_line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        vec![("192.0.2.1".to_string(), 3), ("example.org".to_string(), 2),]
+    );
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
