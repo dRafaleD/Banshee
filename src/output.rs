@@ -714,6 +714,27 @@ pub fn write_managed_and_signature(
     executable: &crate::file_inspect::ExecutableReport,
     prefix: &str,
 ) -> io::Result<()> {
+    if let Some(chk) = &executable.checksum_verification {
+        writeln!(
+            output,
+            "{prefix}PE CheckSum: {} (claimed {}, computed {})",
+            chk.status, chk.claimed, chk.computed
+        )?;
+    }
+    if !executable.forwarded_exports.is_empty() {
+        let preview = executable
+            .forwarded_exports
+            .iter()
+            .take(5)
+            .map(|f| format!("{} -> {}", f.name, f.forwarder))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            output,
+            "{prefix}Forwarded exports ({}): {preview}",
+            executable.forwarded_exports.len()
+        )?;
+    }
     if let Some(dotnet) = &executable.dotnet {
         write_dotnet(output, dotnet, prefix)?;
     }

@@ -343,12 +343,13 @@ fn transport(ethertype: u16, packet: &[u8]) -> Option<Transport<'_>> {
     })
 }
 
-/// First question name of a DNS message.
-fn dns_question(message: &[u8]) -> Option<String> {
+/// First question name and QTYPE of a DNS message.
+fn dns_question(message: &[u8]) -> Option<(String, u16, usize)> {
     if be16(message, 4)? == 0 {
         return None;
     }
     let mut labels = Vec::new();
+    let mut max_label = 0_usize;
     let mut position = 12;
     loop {
         let length = usize::from(*message.get(position)?);
@@ -365,10 +366,30 @@ fn dns_question(message: &[u8]) -> Option<String> {
         {
             return None;
         }
+        max_label = max_label.max(length);
         labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
         position += 1 + length;
     }
-    (!labels.is_empty()).then(|| labels.join("."))
+    let qtype = be16(message, position + 1).unwrap_or(0);
+    (!labels.is_empty()).then(|| (labels.join("."), qtype, max_label))
+}
+
+/// Detect QUIC Initial (v1 `0x00000001` or v2 `0x6B3343CF`) long-header UDP packet.
+fn quic_initial_version(payload: &[u8]) -> Option<&'static str> {
+    if payload.len() < 16 {
+        return None;
+    }
+    let first = payload[0];
+    // Long header (bit 7 = 1) + Fixed Bit (bit 6 = 1), Initial type (bits 4..5 == 0b00 for v1)
+    if (first & 0xC0) != 0xC0 {
+        return None;
+    }
+    let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    match version {
+        0x0000_0001 if (first & 0x30) == 0x00 => Some("QUICv1 Initial"),
+        0x6B33_43CF if (first & 0x30) == 0x10 => Some("QUICv2 Initial"),
+        _ => None,
+    }
 }
 
 /// Host and path of a cleartext HTTP request at the start of a payload.
@@ -718,6 +739,9 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
     let mut conversations = Counter::<(IpAddr, IpAddr)>::new();
     let mut services = Counter::<(&'static str, u16)>::new();
     let mut dns = Counter::<String>::new();
+    let mut dns_txt = Counter::<String>::new();
+    let mut quic_initial = Counter::<String>::new();
+    let mut dns_tunnel_candidates = BTreeSet::<String>::new();
     let mut http_hosts = Counter::<String>::new();
     let mut sni = Counter::<String>::new();
     let mut ja3 = Counter::<String>::new();
@@ -763,8 +787,22 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
         let name = if segment.protocol == 6 { "tcp" } else { "udp" };
         services.add((name, source_port.min(destination_port)));
         if segment.protocol == 17 && (source_port == 53 || destination_port == 53) {
-            if let Some(name) = dns_question(segment.payload) {
+            if let Some((name, qtype, max_label)) = dns_question(segment.payload) {
+                if qtype == 16 {
+                    dns_txt.add(name.clone());
+                }
+                if (max_label >= 32 || name.len() > 64) && dns_tunnel_candidates.len() < MAX_LISTED
+                {
+                    dns_tunnel_candidates.insert(name.clone());
+                }
                 dns.add(name);
+            }
+        } else if segment.protocol == 17 {
+            if let Some(ver) = quic_initial_version(segment.payload) {
+                quic_initial.add(format!(
+                    "{}:{} -> {}:{} ({ver})",
+                    segment.source, source_port, segment.destination, destination_port
+                ));
             }
         } else if segment.protocol == 6 {
             if let Some((host, path)) = http_request(segment.payload) {
@@ -849,11 +887,13 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
     }
     for (label, counter) in [
         ("DNS queries", &dns),
+        ("DNS TXT queries", &dns_txt),
         ("HTTP hosts", &http_hosts),
         ("TLS server names", &sni),
         ("TLS ALPN protocols", &alpn),
         ("TLS JA3 fingerprints", &ja3),
         ("TLS JA4 fingerprints", &ja4),
+        ("QUIC Initial packets", &quic_initial),
     ] {
         if counter.counts.is_empty() {
             continue;
@@ -879,6 +919,11 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
     for url in &raw_ip_http {
         report.suspicious_properties.push(format!(
             "cleartext HTTP request to an IP address host: {url}"
+        ));
+    }
+    for name in &dns_tunnel_candidates {
+        report.suspicious_properties.push(format!(
+            "unusually long DNS query name/label (potential DNS tunneling): {name}"
         ));
     }
 
@@ -1170,5 +1215,46 @@ mod tests {
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[1].len(), 12);
         assert_eq!(parts[2].len(), 12);
+    }
+
+    #[test]
+    fn detects_quic_initial_dns_txt_and_long_dns_tunnel_candidates() {
+        let mut quic_payload = vec![0xC0, 0x00, 0x00, 0x00, 0x01, 0x08];
+        quic_payload.extend(vec![0xAA; 20]);
+        let quic_frame = ethernet(&ipv4_udp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (51515, 443),
+            &quic_payload,
+        ));
+
+        let long_label = "a".repeat(36);
+        let mut dns_payload = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        dns_payload.push(long_label.len() as u8);
+        dns_payload.extend(long_label.as_bytes());
+        dns_payload.push(7);
+        dns_payload.extend(b"example");
+        dns_payload.push(0);
+        // QTYPE=16 (TXT), QCLASS=1 (IN)
+        dns_payload.extend(16_u16.to_be_bytes());
+        dns_payload.extend(1_u16.to_be_bytes());
+        let dns_frame = ethernet(&ipv4_udp(
+            [192, 0, 2, 10],
+            [192, 0, 2, 53],
+            (52525, 53),
+            &dns_payload,
+        ));
+
+        let report = inspect(&classic(&[quic_frame, dns_frame]));
+        assert!(property(&report, "QUIC Initial packets").contains("QUICv1 Initial"));
+        assert!(property(&report, "DNS TXT queries").contains(&format!("{long_label}.example")));
+        assert!(
+            report
+                .suspicious_properties
+                .iter()
+                .any(|item| item.contains("potential DNS tunneling"))
+        );
     }
 }

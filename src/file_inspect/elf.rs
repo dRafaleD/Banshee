@@ -82,6 +82,8 @@ pub(super) fn inspect_elf(bytes: &[u8]) -> Result<Option<ExecutableReport>> {
         universal_architectures: Vec::new(),
         dotnet: None,
         authenticode: None,
+        checksum_verification: None,
+        forwarded_exports: Vec::new(),
     };
     enrich_elf(bytes, bits, little, entry, &mut report);
     Ok(Some(report))

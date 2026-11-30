@@ -183,6 +183,8 @@ fn inspect_thin(bytes: &[u8], base: u64) -> Result<Option<ExecutableReport>> {
         universal_architectures: Vec::new(),
         dotnet: None,
         authenticode: None,
+        checksum_verification: None,
+        forwarded_exports: Vec::new(),
     };
 
     if command_count > MAX_LOAD_COMMANDS {

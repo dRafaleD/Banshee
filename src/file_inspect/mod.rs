@@ -131,6 +131,26 @@ pub struct ExecutableReport {
     /// Authenticode certificate details (not verified).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authenticode: Option<AuthenticodeReport>,
+    /// PE Optional Header checksum verification result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum_verification: Option<ChecksumVerification>,
+    /// PE export forwarder mappings (`dll.Symbol`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forwarded_exports: Vec<ForwardedExport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChecksumVerification {
+    pub claimed: String,
+    pub computed: String,
+    pub valid: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ForwardedExport {
+    pub name: String,
+    pub forwarder: String,
 }
 
 impl ExecutableReport {

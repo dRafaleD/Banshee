@@ -5,9 +5,9 @@ use super::binary::{
     read_u16, read_u32, read_u64,
 };
 use super::{
-    ExecutableReport, ExecutableSection, ImportLibrary, MAX_EXECUTABLE_SECTIONS,
-    MAX_EXECUTABLE_STRING_BYTES, MAX_EXPORTS, MAX_IMPORT_LIBRARIES, MAX_IMPORT_SYMBOLS,
-    OverlayReport,
+    ChecksumVerification, ExecutableReport, ExecutableSection, ForwardedExport, ImportLibrary,
+    MAX_EXECUTABLE_SECTIONS, MAX_EXECUTABLE_STRING_BYTES, MAX_EXPORTS, MAX_IMPORT_LIBRARIES,
+    MAX_IMPORT_SYMBOLS, OverlayReport,
 };
 
 pub(super) fn inspect_pe(bytes: &[u8]) -> Result<Option<ExecutableReport>> {
@@ -63,7 +63,17 @@ pub(super) fn inspect_pe(bytes: &[u8]) -> Result<Option<ExecutableReport>> {
         universal_architectures: Vec::new(),
         dotnet: None,
         authenticode: None,
+        checksum_verification: verify_pe_checksum(bytes, optional + 64),
+        forwarded_exports: Vec::new(),
     };
+    if let Some(chk) = &report.checksum_verification
+        && chk.status == "mismatch"
+    {
+        report.suspicious_properties.push(format!(
+            "PE Optional Header checksum mismatch (claimed {}, computed {})",
+            chk.claimed, chk.computed
+        ));
+    }
     report.rich_header = super::pe_extra::rich_header(bytes, pe_offset);
     enrich_pe(bytes, pe_offset, optional, bits, sections, &mut report);
     super::pe_extra::annotate(&mut report, entry);
@@ -196,7 +206,14 @@ fn enrich_pe(
         && export_rva != 0
         && export_size != 0
     {
-        parse_pe_exports(bytes, export_rva, &section_maps, size_of_headers, report);
+        parse_pe_exports(
+            bytes,
+            export_rva,
+            export_size,
+            &section_maps,
+            size_of_headers,
+            report,
+        );
     }
     if let Some((import_rva, import_size)) = directory(1)
         && import_rva != 0
@@ -418,9 +435,42 @@ fn parse_pe_imports(
     }
 }
 
+fn verify_pe_checksum(bytes: &[u8], checksum_offset: usize) -> Option<ChecksumVerification> {
+    let claimed = read_u32(bytes, checksum_offset, true)?;
+    let mut sum: u32 = 0;
+    let len = bytes.len();
+    for offset in (0..len).step_by(2) {
+        let in_chk = |idx: usize| idx >= checksum_offset && idx < checksum_offset + 4;
+        let b0 = if in_chk(offset) { 0 } else { bytes[offset] };
+        let b1 = if offset + 1 >= len || in_chk(offset + 1) {
+            0
+        } else {
+            bytes[offset + 1]
+        };
+        sum += u32::from(u16::from_le_bytes([b0, b1]));
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    let computed = ((sum & 0xFFFF) as u64 + len as u64) as u32;
+    let status = if claimed == 0 {
+        "unset"
+    } else if claimed == computed {
+        "valid"
+    } else {
+        "mismatch"
+    };
+    Some(ChecksumVerification {
+        claimed: format!("0x{claimed:08X}"),
+        computed: format!("0x{computed:08X}"),
+        valid: claimed == computed && claimed != 0,
+        status: status.to_owned(),
+    })
+}
+
 fn parse_pe_exports(
     bytes: &[u8],
     directory_rva: u32,
+    directory_size: u32,
     sections: &[PeSectionMap],
     size_of_headers: u32,
     report: &mut ExecutableReport,
@@ -437,14 +487,19 @@ fn parse_pe_exports(
             .push("PE export directory is truncated".to_owned());
         return;
     };
+    let functions_count = read_u32(directory, 20, true).unwrap_or(0) as usize;
     let names = read_u32(directory, 24, true).unwrap_or(0) as usize;
+    let funcs_rva = read_u32(directory, 28, true).unwrap_or(0);
     let names_rva = read_u32(directory, 32, true).unwrap_or(0);
+    let ords_rva = read_u32(directory, 36, true).unwrap_or(0);
     let Some(names_offset) = pe_rva_to_offset(names_rva, sections, size_of_headers) else {
         report
             .parse_warnings
             .push("PE export name table is unavailable".to_owned());
         return;
     };
+    let funcs_offset = pe_rva_to_offset(funcs_rva, sections, size_of_headers);
+    let ords_offset = pe_rva_to_offset(ords_rva, sections, size_of_headers);
     let count = names.min(MAX_EXPORTS);
     report.exports_truncated = names > count;
     for index in 0..count {
@@ -462,6 +517,22 @@ fn parse_pe_exports(
                 .push(format!("PE export name {index} is unavailable"));
             continue;
         };
+        if let (Some(foff), Some(ooff)) = (funcs_offset, ords_offset)
+            && let Some(func_idx) = read_u16(bytes, ooff.saturating_add(index * 2), true)
+            && usize::from(func_idx) < functions_count
+            && let Some(eat_rva) =
+                read_u32(bytes, foff.saturating_add(usize::from(func_idx) * 4), true)
+            && eat_rva >= directory_rva
+            && eat_rva < directory_rva.saturating_add(directory_size)
+            && let Some(fwd) = pe_rva_to_offset(eat_rva, sections, size_of_headers)
+                .and_then(|fwd_off| read_c_string(bytes, fwd_off, MAX_EXECUTABLE_STRING_BYTES))
+            && !fwd.is_empty()
+        {
+            report.forwarded_exports.push(ForwardedExport {
+                name: name.clone(),
+                forwarder: fwd,
+            });
+        }
         report.exports.push(name);
     }
 }
@@ -507,4 +578,75 @@ fn pe_subsystem(subsystem: u16) -> String {
         _ => return format!("unknown ({subsystem})"),
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_pe_checksum_and_extracts_forwarded_exports() {
+        let mut pe = vec![0_u8; 0x300];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1_u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&240_u16.to_le_bytes());
+
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x20B_u16.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[opt + 68..opt + 70].copy_from_slice(&3_u16.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16_u32.to_le_bytes());
+
+        // Export directory inside header bounds at 0x1A0..0x200
+        let exp_rva = 0x1A0_u32;
+        let exp_size = 0x60_u32;
+        pe[opt + 112..opt + 116].copy_from_slice(&exp_rva.to_le_bytes());
+        pe[opt + 116..opt + 120].copy_from_slice(&exp_size.to_le_bytes());
+
+        let sec = opt + 240;
+        pe[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x100_u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x100_u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200_u32.to_le_bytes());
+
+        let exp = 0x1A0_usize;
+        pe[exp + 20..exp + 24].copy_from_slice(&1_u32.to_le_bytes()); // NumberOfFunctions
+        pe[exp + 24..exp + 28].copy_from_slice(&1_u32.to_le_bytes()); // NumberOfNames
+        pe[exp + 28..exp + 32].copy_from_slice(&0x1C8_u32.to_le_bytes()); // AddressOfFunctions
+        pe[exp + 32..exp + 36].copy_from_slice(&0x1CC_u32.to_le_bytes()); // AddressOfNames
+        pe[exp + 36..exp + 40].copy_from_slice(&0x1D0_u32.to_le_bytes()); // AddressOfNameOrdinals
+        pe[0x1C8..0x1CC].copy_from_slice(&0x1E4_u32.to_le_bytes()); // EAT -> inside [0x1A0..0x200)
+        pe[0x1CC..0x1D0].copy_from_slice(&0x1D4_u32.to_le_bytes()); // Name RVA
+        pe[0x1D0..0x1D2].copy_from_slice(&0_u16.to_le_bytes()); // Ordinal idx 0
+        pe[0x1D4..0x1E0].copy_from_slice(b"FwdSleep\0\0\0\0");
+        pe[0x1E4..0x1F3].copy_from_slice(b"KERNEL32.Sleep\0");
+
+        // Set wrong non-zero checksum first -> mismatch
+        pe[opt + 64..opt + 68].copy_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+        let bad = inspect_pe(&pe).unwrap().unwrap();
+        assert_eq!(
+            bad.checksum_verification.as_ref().unwrap().status,
+            "mismatch"
+        );
+        assert_eq!(bad.forwarded_exports.len(), 1);
+        assert_eq!(bad.forwarded_exports[0].name, "FwdSleep");
+        assert_eq!(bad.forwarded_exports[0].forwarder, "KERNEL32.Sleep");
+
+        // Patch computed checksum back in -> valid
+        let computed = u32::from_str_radix(
+            bad.checksum_verification
+                .unwrap()
+                .computed
+                .trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        pe[opt + 64..opt + 68].copy_from_slice(&computed.to_le_bytes());
+        let good = inspect_pe(&pe).unwrap().unwrap();
+        assert_eq!(good.checksum_verification.unwrap().status, "valid");
+    }
 }

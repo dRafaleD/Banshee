@@ -149,6 +149,15 @@ pub fn compare(left: &Path, right: &Path) -> Result<AnalysisDiff> {
         ("hash.ssdeep", "/hashes/ssdeep"),
         ("hash.tlsh", "/hashes/tlsh"),
         ("file.executable.imphash", "/file/executable/imphash"),
+        (
+            "file.executable.checksum_verification",
+            "/file/executable/checksum_verification",
+        ),
+        (
+            "file.executable.forwarded_exports",
+            "/file/executable/forwarded_exports",
+        ),
+        ("file.document.properties", "/file/document/properties"),
         ("file.format", "/file/format"),
         ("file.size", "/file/size"),
         ("file.executable.format", "/file/executable/format"),
