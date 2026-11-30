@@ -1111,6 +1111,18 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
             .suspicious_properties
             .push("cleartext HTTP Authorization header observed".to_owned());
     }
+    for banner in proto_banners.counts.keys() {
+        let lower = banner.to_ascii_lowercase();
+        if lower.starts_with("socks")
+            || lower.starts_with("irc:")
+            || lower.starts_with("ftp:pass")
+            || lower.starts_with("smtp:auth")
+        {
+            report.suspicious_properties.push(format!(
+                "suspicious cleartext or proxy protocol banner: {banner}"
+            ));
+        }
+    }
 
     report.extra_text = dns
         .counts
@@ -1524,6 +1536,14 @@ mod tests {
                 .suspicious_properties
                 .iter()
                 .any(|p| p.contains("potential DGA domain") && p.contains("xk9q2m7v4p8z3n6w1r.com")),
+            "{:?}",
+            report.suspicious_properties
+        );
+        assert!(
+            report
+                .suspicious_properties
+                .iter()
+                .any(|p| p.contains("irc:JOIN #botnet")),
             "{:?}",
             report.suspicious_properties
         );
