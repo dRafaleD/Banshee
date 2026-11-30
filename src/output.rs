@@ -757,6 +757,13 @@ pub fn write_managed_and_signature(
     if let Some(sig) = &executable.code_signature_summary {
         writeln!(output, "{prefix}Mach-O code signature: {sig}")?;
     }
+    if let Some(h) = &executable.elf_hardening {
+        writeln!(
+            output,
+            "{prefix}ELF hardening: NX={} PIE={} RELRO={} Canary={}",
+            h.nx, h.pie, h.relro, h.stack_canary
+        )?;
+    }
     if let Some(dotnet) = &executable.dotnet {
         write_dotnet(output, dotnet, prefix)?;
     }

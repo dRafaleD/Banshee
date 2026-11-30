@@ -187,6 +187,7 @@ fn inspect_thin(bytes: &[u8], base: u64) -> Result<Option<ExecutableReport>> {
         forwarded_exports: Vec::new(),
         delay_imports: Vec::new(),
         code_signature_summary: None,
+        elf_hardening: None,
     };
 
     if command_count > MAX_LOAD_COMMANDS {

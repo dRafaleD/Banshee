@@ -5,8 +5,8 @@ use super::binary::{
     read_file_string, read_u16, read_u32, read_u64,
 };
 use super::{
-    ExecutableReport, ExecutableSection, MAX_EXECUTABLE_SECTIONS, MAX_EXECUTABLE_STRING_BYTES,
-    MAX_IMPORT_SYMBOLS,
+    ElfHardeningSummary, ExecutableReport, ExecutableSection, MAX_EXECUTABLE_SECTIONS,
+    MAX_EXECUTABLE_STRING_BYTES, MAX_IMPORT_SYMBOLS,
 };
 
 pub(super) fn inspect_elf(bytes: &[u8]) -> Result<Option<ExecutableReport>> {
@@ -86,6 +86,7 @@ pub(super) fn inspect_elf(bytes: &[u8]) -> Result<Option<ExecutableReport>> {
         forwarded_exports: Vec::new(),
         delay_imports: Vec::new(),
         code_signature_summary: None,
+        elf_hardening: None,
     };
     enrich_elf(bytes, bits, little, entry, &mut report);
     Ok(Some(report))
@@ -163,7 +164,8 @@ fn enrich_elf(bytes: &[u8], bits: u8, little: bool, entry: u64, report: &mut Exe
                 .push("ELF interpreter path is unavailable or invalid".to_owned());
         }
     }
-    parse_elf_dynamic(bytes, bits, little, &segments, report);
+    let dyn_flags = parse_elf_dynamic(bytes, bits, little, &segments, report);
+    let mut stack_canary = dyn_flags.stack_canary;
     parse_elf_sections(
         bytes,
         bits,
@@ -175,8 +177,53 @@ fn enrich_elf(bytes: &[u8], bits: u8, little: bool, entry: u64, report: &mut Exe
             string_index.unwrap_or(0),
         ),
         report,
+        &mut stack_canary,
+    );
+    compute_elf_hardening(
+        &segments,
+        dyn_flags.bind_now,
+        dyn_flags.has_pie_flag,
+        stack_canary,
+        report,
     );
     flag_elf_properties(bytes, entry, &segments, report);
+}
+
+#[derive(Default)]
+struct ElfDynamicFlags {
+    bind_now: bool,
+    has_pie_flag: bool,
+    stack_canary: bool,
+}
+
+fn compute_elf_hardening(
+    segments: &[ElfSegment],
+    bind_now: bool,
+    has_pie_flag: bool,
+    stack_canary: bool,
+    report: &mut ExecutableReport,
+) {
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const PT_GNU_RELRO: u32 = 0x6474_e552;
+    let nx = !segments
+        .iter()
+        .any(|segment| segment.kind == PT_GNU_STACK && segment.flags & 0x1 != 0);
+    let has_relro = segments.iter().any(|segment| segment.kind == PT_GNU_RELRO);
+    let relro = if !has_relro {
+        "none"
+    } else if bind_now {
+        "full"
+    } else {
+        "partial"
+    }
+    .to_owned();
+    let pie = report.kind == "shared object" && (report.interpreter.is_some() || has_pie_flag);
+    report.elf_hardening = Some(ElfHardeningSummary {
+        nx,
+        pie,
+        relro,
+        stack_canary,
+    });
 }
 
 /// Hardening gaps and tampering signs that are visible from the headers alone.
@@ -371,9 +418,9 @@ fn parse_elf_dynamic(
     little: bool,
     segments: &[ElfSegment],
     report: &mut ExecutableReport,
-) {
+) -> ElfDynamicFlags {
     let Some(dynamic) = segments.iter().find(|segment| segment.kind == 2) else {
-        return;
+        return ElfDynamicFlags::default();
     };
     let entry_size = if bits == 64 { 16 } else { 8 };
     let declared_entries = usize::try_from(dynamic.file_size)
@@ -389,6 +436,7 @@ fn parse_elf_dynamic(
     let mut needed = Vec::new();
     let mut rpath = None;
     let mut runpath = None;
+    let mut flags = ElfDynamicFlags::default();
     for index in 0..available_entries {
         let Some(offset) = usize::try_from(dynamic.offset)
             .ok()
@@ -425,7 +473,17 @@ fn parse_elf_dynamic(
             5 => string_table_address = Some(value),
             10 => string_table_size = Some(value),
             15 => rpath = Some(value),
+            24 => flags.bind_now = true,
             29 => runpath = Some(value),
+            30 if value & 0x8 != 0 => flags.bind_now = true,
+            0x6fff_fffb => {
+                if value & 0x1 != 0 {
+                    flags.bind_now = true;
+                }
+                if value & 0x0800_0000 != 0 {
+                    flags.has_pie_flag = true;
+                }
+            }
             _ => {}
         }
     }
@@ -435,15 +493,21 @@ fn parse_elf_dynamic(
                 .parse_warnings
                 .push("ELF dynamic string table address is missing".to_owned());
         }
-        return;
+        return flags;
     };
     let Some(string_offset) = elf_vaddr_to_offset(string_address, segments) else {
         report
             .parse_warnings
             .push("ELF dynamic string table cannot be mapped to file data".to_owned());
-        return;
+        return flags;
     };
     let string_limit = string_table_size.unwrap_or(MAX_EXECUTABLE_STRING_BYTES as u64);
+    if let Some(strtab) = file_slice(bytes, string_offset, string_limit.min(256 * 1024))
+        && (strtab.windows(16).any(|w| w == b"__stack_chk_fail")
+            || strtab.windows(17).any(|w| w == b"__stack_chk_guard"))
+    {
+        flags.stack_canary = true;
+    }
     if needed.len() > MAX_IMPORT_SYMBOLS {
         report.needed_libraries_truncated = true;
     }
@@ -468,6 +532,7 @@ fn parse_elf_dynamic(
             .then(|| read_c_string_u64(bytes, string_offset.saturating_add(offset)))
             .flatten()
     });
+    flags
 }
 
 fn parse_elf_sections(
@@ -476,6 +541,7 @@ fn parse_elf_sections(
     little: bool,
     table: (u64, u16, u16, u16),
     report: &mut ExecutableReport,
+    stack_canary: &mut bool,
 ) {
     let (table_offset, entry_size, declared_count, string_index) = table;
     if table_offset == 0 || declared_count == 0 {
@@ -559,6 +625,14 @@ fn parse_elf_sections(
                 display_section_name(&name, index)
             ));
         }
+        if !*stack_canary
+            && (name == ".dynstr" || name == ".strtab")
+            && let Some(sym_bytes) = file_slice(bytes, section.offset, section.size.min(256 * 1024))
+            && (sym_bytes.windows(16).any(|w| w == b"__stack_chk_fail")
+                || sym_bytes.windows(17).any(|w| w == b"__stack_chk_guard"))
+        {
+            *stack_canary = true;
+        }
         names.push(name.clone());
         report.section_details.push(ExecutableSection {
             name: display_section_name(&name, index),
@@ -632,5 +706,51 @@ mod tests {
         bytes[72..80].copy_from_slice(&(u64::MAX - 3).to_le_bytes()); // p_offset
         bytes[96..104].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
         let _ = inspect_elf(&bytes);
+    }
+
+    #[test]
+    fn computes_elf_hardening_nx_pie_full_relro_and_stack_canary() {
+        // ELF64 ET_DYN + PT_LOAD + PT_INTERP + PT_GNU_RELRO + PT_GNU_STACK(RW) + PT_DYNAMIC(DT_BIND_NOW + DT_STRTAB)
+        let mut bytes = vec![0u8; 1024];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2; // 64-bit
+        bytes[5] = 1; // little endian
+        bytes[6] = 1;
+        bytes[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        bytes[18..20].copy_from_slice(&0x3Eu16.to_le_bytes()); // x86-64
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        bytes[56..58].copy_from_slice(&5u16.to_le_bytes()); // e_phnum = 5
+
+        let mut ph = |idx: usize, ptype: u32, pflags: u32, poff: u64, pvaddr: u64, pfz: u64| {
+            let base = 64 + idx * 56;
+            bytes[base..base + 4].copy_from_slice(&ptype.to_le_bytes());
+            bytes[base + 4..base + 8].copy_from_slice(&pflags.to_le_bytes());
+            bytes[base + 8..base + 16].copy_from_slice(&poff.to_le_bytes());
+            bytes[base + 16..base + 24].copy_from_slice(&pvaddr.to_le_bytes());
+            bytes[base + 32..base + 40].copy_from_slice(&pfz.to_le_bytes());
+            bytes[base + 40..base + 48].copy_from_slice(&pfz.to_le_bytes());
+        };
+        ph(0, 1, 5, 0, 0, 1024); // PT_LOAD
+        ph(1, 3, 4, 512, 512, 28); // PT_INTERP
+        ph(2, 0x6474_e551, 6, 0, 0, 0); // PT_GNU_STACK (RW -> NX enabled)
+        ph(3, 0x6474_e552, 4, 0, 0, 0); // PT_GNU_RELRO
+        ph(4, 2, 6, 560, 560, 64); // PT_DYNAMIC
+
+        bytes[512..540].copy_from_slice(b"/lib64/ld-linux-x86-64.so.2\0");
+        // DT_STRTAB (5) -> 640, DT_STRSZ (10) -> 32, DT_BIND_NOW (24) -> 0
+        bytes[560..568].copy_from_slice(&5u64.to_le_bytes());
+        bytes[568..576].copy_from_slice(&640u64.to_le_bytes());
+        bytes[576..584].copy_from_slice(&10u64.to_le_bytes());
+        bytes[584..592].copy_from_slice(&32u64.to_le_bytes());
+        bytes[592..600].copy_from_slice(&24u64.to_le_bytes());
+        bytes[640..658].copy_from_slice(b"\0__stack_chk_fail\0");
+
+        let rep = inspect_elf(&bytes).unwrap().unwrap();
+        let hard = rep.elf_hardening.expect("expected elf_hardening summary");
+        assert!(hard.nx);
+        assert!(hard.pie);
+        assert_eq!(hard.relro, "full");
+        assert!(hard.stack_canary);
     }
 }

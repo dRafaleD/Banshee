@@ -143,6 +143,17 @@ pub struct ExecutableReport {
     /// Mach-O Apple CodeDirectory summary extracted from `LC_CODE_SIGNATURE`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_signature_summary: Option<String>,
+    /// ELF binary hardening flags (`NX`, `PIE`, `RELRO`, `Stack Canary`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elf_hardening: Option<ElfHardeningSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ElfHardeningSummary {
+    pub nx: bool,
+    pub pie: bool,
+    pub relro: String,
+    pub stack_canary: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

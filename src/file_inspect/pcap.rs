@@ -471,7 +471,81 @@ fn raw_tcp_protocol(payload: &[u8]) -> Option<(&'static str, String)> {
             return Some(("socks", t));
         }
     }
+    let line = String::from_utf8_lossy(&payload[..payload.len().min(128)])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let upper = line.to_ascii_uppercase();
+    if upper.starts_with("USER ") {
+        return Some(("ftp", line));
+    }
+    if upper.starts_with("PASS ") {
+        return Some(("ftp", "PASS <redacted>".to_owned()));
+    }
+    if upper.starts_with("AUTH PLAIN") || upper.starts_with("AUTH LOGIN") {
+        let mech = line
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(("smtp", mech));
+    }
+    if upper.starts_with("NICK ") || upper.starts_with("JOIN #") {
+        return Some(("irc", line));
+    }
     None
+}
+
+fn http_auth_scheme(payload: &[u8]) -> Option<String> {
+    let head = String::from_utf8_lossy(&payload[..payload.len().min(4096)]);
+    for line in head.lines().take_while(|l| !l.trim().is_empty()) {
+        if let Some((k, v)) = line.split_once(':')
+            && (k.trim().eq_ignore_ascii_case("authorization")
+                || k.trim().eq_ignore_ascii_case("proxy-authorization"))
+        {
+            let scheme = v.split_whitespace().next().unwrap_or("present").trim();
+            if !scheme.is_empty() {
+                return Some(scheme.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_likely_dga_domain(domain: &str) -> bool {
+    let left = domain.trim().split('.').next().unwrap_or("");
+    if left.len() < 14 || left.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = left.to_ascii_lowercase();
+    let mut counts = [0u32; 256];
+    let bytes = lower.as_bytes();
+    for &b in bytes {
+        counts[usize::from(b)] += 1;
+    }
+    let n = bytes.len() as f64;
+    let entropy: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = f64::from(c) / n;
+            -p * p.log2()
+        })
+        .sum();
+    if entropy < 3.6 {
+        return false;
+    }
+    let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
+    let distinct_consonants = lower
+        .bytes()
+        .filter(|b| {
+            b.is_ascii_alphabetic() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
+    has_digit || distinct_consonants >= 5
 }
 
 /// Host and path of a cleartext HTTP request at the start of a payload.
@@ -825,7 +899,9 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
     let mut doh_queries = Counter::<String>::new();
     let mut quic_initial = Counter::<String>::new();
     let mut proto_banners = Counter::<String>::new();
+    let mut http_auth = Counter::<String>::new();
     let mut dns_tunnel_candidates = BTreeSet::<String>::new();
+    let mut dga_candidates = BTreeSet::<String>::new();
     let mut http_hosts = Counter::<String>::new();
     let mut sni = Counter::<String>::new();
     let mut ja3 = Counter::<String>::new();
@@ -879,6 +955,9 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
                 {
                     dns_tunnel_candidates.insert(name.clone());
                 }
+                if is_likely_dga_domain(&name) && dga_candidates.len() < MAX_LISTED {
+                    dga_candidates.insert(name.clone());
+                }
                 dns.add(name);
             }
         } else if segment.protocol == 17 {
@@ -890,6 +969,9 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
             }
         } else if segment.protocol == 6 {
             if let Some((host, path)) = http_request(segment.payload) {
+                if let Some(scheme) = http_auth_scheme(segment.payload) {
+                    http_auth.add(format!("{scheme}@{host}"));
+                }
                 if let Some(qname) = doh_query(segment.payload, &path) {
                     doh_queries.add(qname.clone());
                     dns.add(qname);
@@ -985,6 +1067,7 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
         ("TLS JA3 fingerprints", &ja3),
         ("TLS JA4 fingerprints", &ja4),
         ("QUIC Initial packets", &quic_initial),
+        ("HTTP Authorization headers", &http_auth),
         ("TCP protocol banners/proxies", &proto_banners),
     ] {
         if counter.counts.is_empty() {
@@ -1017,6 +1100,16 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
         report.suspicious_properties.push(format!(
             "unusually long DNS query name/label (potential DNS tunneling): {name}"
         ));
+    }
+    for name in &dga_candidates {
+        report.suspicious_properties.push(format!(
+            "high-entropy DNS query name (potential DGA domain): {name}"
+        ));
+    }
+    if !http_auth.counts.is_empty() {
+        report
+            .suspicious_properties
+            .push("cleartext HTTP Authorization header observed".to_owned());
     }
 
     report.extra_text = dns
@@ -1387,5 +1480,52 @@ mod tests {
             property(&report, "TCP protocol banners/proxies").contains("socks:socks5:tor.net:443")
         );
         assert!(property(&report, "TCP protocol banners/proxies").contains("smb:SMB2/3"));
+    }
+
+    #[test]
+    fn detects_http_auth_cleartext_ftp_irc_and_dga_dns() {
+        let http = ethernet(&ipv4_tcp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (52001, 80),
+            b"GET /secret HTTP/1.1\r\nHost: login.example\r\nAuthorization: Bearer tok123\r\n\r\n",
+        ));
+        let ftp = ethernet(&ipv4_tcp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (52002, 21),
+            b"PASS supersecret\r\n",
+        ));
+        let irc = ethernet(&ipv4_tcp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (52003, 6667),
+            b"JOIN #botnet\r\n",
+        ));
+        let mut dns_payload = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 18,
+        ];
+        dns_payload.extend_from_slice(b"xk9q2m7v4p8z3n6w1r");
+        dns_payload.extend_from_slice(&[3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
+        let dns = ethernet(&ipv4_udp(
+            [192, 0, 2, 10],
+            [8, 8, 8, 8],
+            (52004, 53),
+            &dns_payload,
+        ));
+
+        let report = inspect(&classic(&[http, ftp, irc, dns]));
+        assert!(property(&report, "HTTP Authorization headers").contains("Bearer@login.example"));
+        let banners = property(&report, "TCP protocol banners/proxies");
+        assert!(banners.contains("ftp:PASS <redacted>"), "{banners}");
+        assert!(banners.contains("irc:JOIN #botnet"), "{banners}");
+        assert!(
+            report
+                .suspicious_properties
+                .iter()
+                .any(|p| p.contains("potential DGA domain") && p.contains("xk9q2m7v4p8z3n6w1r.com")),
+            "{:?}",
+            report.suspicious_properties
+        );
     }
 }

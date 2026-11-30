@@ -165,6 +165,10 @@ pub fn compare(left: &Path, right: &Path) -> Result<AnalysisDiff> {
             "file.executable.code_signature_summary",
             "/file/executable/code_signature_summary",
         ),
+        (
+            "file.executable.elf_hardening",
+            "/file/executable/elf_hardening",
+        ),
         ("file.document.properties", "/file/document/properties"),
         ("file.format", "/file/format"),
         ("file.size", "/file/size"),
