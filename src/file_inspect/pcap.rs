@@ -392,6 +392,88 @@ fn quic_initial_version(payload: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Extracts DNS-over-HTTPS query name from GET parameters or RFC 8484 POST wire body.
+fn doh_query(payload: &[u8], path: &str) -> Option<String> {
+    let lower_path = path.to_ascii_lowercase();
+    let head = String::from_utf8_lossy(&payload[..payload.len().min(4096)]);
+    let has_doh_ctype = head
+        .lines()
+        .take_while(|l| !l.trim().is_empty())
+        .any(|l| l.to_ascii_lowercase().contains("application/dns-"));
+    let is_doh_path = lower_path.starts_with("/dns-query") || lower_path.starts_with("/resolve");
+    if !is_doh_path && !has_doh_ctype {
+        return None;
+    }
+    if let Some((_, qs)) = path.split_once('?') {
+        for pair in qs.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.eq_ignore_ascii_case("name")
+            {
+                let safe: String = v
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .take(253)
+                    .collect();
+                if !safe.is_empty() {
+                    return Some(safe.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if let Some(pos) = payload.windows(4).position(|w| w == b"\r\n\r\n")
+        && let Some((qname, _, _)) = dns_question(&payload[pos + 4..])
+    {
+        return Some(qname);
+    }
+    None
+}
+
+/// Extracts SOCKS proxy target, SSH banner, or SMB2/3 negotiate indicator from TCP payloads.
+fn raw_tcp_protocol(payload: &[u8]) -> Option<(&'static str, String)> {
+    if payload.starts_with(b"SSH-") {
+        let banner = String::from_utf8_lossy(&payload[..payload.len().min(96)])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !banner.is_empty() {
+            return Some(("ssh", banner));
+        }
+    }
+    if payload.len() >= 8 && &payload[4..8] == b"\xfeSMB" {
+        return Some(("smb", format!("SMB2/3 ({}B)", payload.len())));
+    }
+    if payload.len() >= 7 && payload[0] == 0x05 && matches!(payload[1], 1..=3) {
+        let target = match payload[3] {
+            1 if payload.len() >= 10 => {
+                let ip = format!(
+                    "{}.{}.{}.{}",
+                    payload[4], payload[5], payload[6], payload[7]
+                );
+                let port = u16::from_be_bytes([payload[8], payload[9]]);
+                Some(format!("socks5:{ip}:{port}"))
+            }
+            3 if payload.len() >= 7 => {
+                let len = usize::from(payload[4]);
+                if payload.len() >= 5 + len + 2 {
+                    let domain = String::from_utf8_lossy(&payload[5..5 + len]).to_ascii_lowercase();
+                    let port = u16::from_be_bytes([payload[5 + len], payload[6 + len]]);
+                    Some(format!("socks5:{domain}:{port}"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(t) = target {
+            return Some(("socks", t));
+        }
+    }
+    None
+}
+
 /// Host and path of a cleartext HTTP request at the start of a payload.
 fn http_request(payload: &[u8]) -> Option<(String, String)> {
     const METHODS: &[&[u8]] = &[
@@ -740,7 +822,9 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
     let mut services = Counter::<(&'static str, u16)>::new();
     let mut dns = Counter::<String>::new();
     let mut dns_txt = Counter::<String>::new();
+    let mut doh_queries = Counter::<String>::new();
     let mut quic_initial = Counter::<String>::new();
+    let mut proto_banners = Counter::<String>::new();
     let mut dns_tunnel_candidates = BTreeSet::<String>::new();
     let mut http_hosts = Counter::<String>::new();
     let mut sni = Counter::<String>::new();
@@ -806,6 +890,10 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
             }
         } else if segment.protocol == 6 {
             if let Some((host, path)) = http_request(segment.payload) {
+                if let Some(qname) = doh_query(segment.payload, &path) {
+                    doh_queries.add(qname.clone());
+                    dns.add(qname);
+                }
                 let url = format!("http://{host}{path}");
                 let bare = host
                     .rsplit_once(':')
@@ -826,6 +914,8 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
                 }
                 ja3.add(hello.ja3);
                 ja4.add(hello.ja4);
+            } else if let Some((kind_lbl, detail)) = raw_tcp_protocol(segment.payload) {
+                proto_banners.add(format!("{kind_lbl}:{detail}"));
             }
         }
         true
@@ -888,12 +978,14 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
     for (label, counter) in [
         ("DNS queries", &dns),
         ("DNS TXT queries", &dns_txt),
+        ("DoH queries", &doh_queries),
         ("HTTP hosts", &http_hosts),
         ("TLS server names", &sni),
         ("TLS ALPN protocols", &alpn),
         ("TLS JA3 fingerprints", &ja3),
         ("TLS JA4 fingerprints", &ja4),
         ("QUIC Initial packets", &quic_initial),
+        ("TCP protocol banners/proxies", &proto_banners),
     ] {
         if counter.counts.is_empty() {
             continue;
@@ -1256,5 +1348,44 @@ mod tests {
                 .iter()
                 .any(|item| item.contains("potential DNS tunneling"))
         );
+    }
+
+    #[test]
+    fn extracts_doh_ssh_smb_and_socks5_targets() {
+        let doh = ethernet(&ipv4_tcp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (51001, 443),
+            b"GET /dns-query?name=doh.c2.example&type=A HTTP/1.1\r\nHost: dns.google\r\n\r\n",
+        ));
+        let ssh = ethernet(&ipv4_tcp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (51002, 22),
+            b"SSH-2.0-OpenSSH_9.6\r\n",
+        ));
+        let socks5 = ethernet(&ipv4_tcp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (51003, 1080),
+            &[
+                0x05, 0x01, 0x00, 0x03, 7, b't', b'o', b'r', b'.', b'n', b'e', b't', 0x01, 0xBB,
+            ],
+        ));
+        let smb = ethernet(&ipv4_tcp(
+            [192, 0, 2, 10],
+            [203, 0, 113, 9],
+            (51004, 445),
+            &[0x00, 0x00, 0x00, 0x10, 0xfe, b'S', b'M', b'B', 0x40, 0x00],
+        ));
+        let report = inspect(&classic(&[doh, ssh, socks5, smb]));
+        assert!(property(&report, "DoH queries").contains("doh.c2.example"));
+        assert!(
+            property(&report, "TCP protocol banners/proxies").contains("ssh:SSH-2.0-OpenSSH_9.6")
+        );
+        assert!(
+            property(&report, "TCP protocol banners/proxies").contains("socks:socks5:tor.net:443")
+        );
+        assert!(property(&report, "TCP protocol banners/proxies").contains("smb:SMB2/3"));
     }
 }

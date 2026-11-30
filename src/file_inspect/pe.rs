@@ -66,6 +66,7 @@ pub(super) fn inspect_pe(bytes: &[u8]) -> Result<Option<ExecutableReport>> {
         checksum_verification: verify_pe_checksum(bytes, optional + 64),
         forwarded_exports: Vec::new(),
         delay_imports: Vec::new(),
+        code_signature_summary: None,
     };
     if let Some(chk) = &report.checksum_verification
         && chk.status == "mismatch"

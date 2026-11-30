@@ -140,6 +140,9 @@ pub struct ExecutableReport {
     /// PE delay-load import directory entries (`DataDirectory[13]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub delay_imports: Vec<ImportLibrary>,
+    /// Mach-O Apple CodeDirectory summary extracted from `LC_CODE_SIGNATURE`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_signature_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

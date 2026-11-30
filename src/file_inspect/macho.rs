@@ -186,6 +186,7 @@ fn inspect_thin(bytes: &[u8], base: u64) -> Result<Option<ExecutableReport>> {
         checksum_verification: None,
         forwarded_exports: Vec::new(),
         delay_imports: Vec::new(),
+        code_signature_summary: None,
     };
 
     if command_count > MAX_LOAD_COMMANDS {
@@ -251,7 +252,25 @@ fn inspect_thin(bytes: &[u8], base: u64) -> Result<Option<ExecutableReport>> {
             }
             LC_RPATH => rpaths.extend(command_string(8)),
             LC_LOAD_DYLINKER => report.interpreter = command_string(8),
-            LC_CODE_SIGNATURE => report.signature_present = Some(true),
+            LC_CODE_SIGNATURE => {
+                report.signature_present = Some(true);
+                if let (Some(dataoff), Some(datasize)) =
+                    (read_u32(body, 8, little), read_u32(body, 12, little))
+                {
+                    let abs_off = base.saturating_add(u64::from(dataoff)) as usize;
+                    let end = abs_off.saturating_add(usize::try_from(datasize).unwrap_or(0));
+                    if let Some(blob) = bytes.get(abs_off..end.min(bytes.len()))
+                        && let Some((summary, is_adhoc)) = inspect_code_signature(blob)
+                    {
+                        report.code_signature_summary = Some(summary);
+                        if is_adhoc {
+                            report.suspicious_properties.push(
+                                "Mach-O uses an ad-hoc code signature (CS_ADHOC) without a CA-backed developer certificate".to_owned()
+                            );
+                        }
+                    }
+                }
+            }
             LC_MAIN => {
                 if let Some(entry) = read_u64(body, 8, little) {
                     report.entry_point = format!("0x{entry:X} (file offset)");
@@ -361,6 +380,61 @@ fn flag_properties(report: &mut ExecutableReport, kind: u32, flags: u32) {
             ));
         }
     }
+}
+
+/// Inspects an Apple `CS_SuperBlob` (`0xFADE0CC0`) or standalone `CS_CodeDirectory` (`0xFADE0C02`).
+/// Returns `(summary, is_adhoc)`.
+fn inspect_code_signature(blob: &[u8]) -> Option<(String, bool)> {
+    const CS_MAGIC_EMBEDDED_SIGNATURE: u32 = 0xFADE_0CC0;
+    const CS_MAGIC_CODEDIRECTORY: u32 = 0xFADE_0C02;
+    const CS_ADHOC: u32 = 0x0002;
+    const CS_RUNTIME: u32 = 0x0001_0000;
+    const CS_LINKER_SIGNED: u32 = 0x0002_0000;
+
+    let cd_slice = match read_u32(blob, 0, false)? {
+        CS_MAGIC_CODEDIRECTORY => blob,
+        CS_MAGIC_EMBEDDED_SIGNATURE => {
+            let count = read_u32(blob, 8, false)?.min(32) as usize;
+            let mut found = None;
+            for i in 0..count {
+                let entry_off = 12 + i * 8;
+                let blob_off = read_u32(blob, entry_off + 4, false)? as usize;
+                if let Some(candidate) = blob.get(blob_off..)
+                    && read_u32(candidate, 0, false) == Some(CS_MAGIC_CODEDIRECTORY)
+                {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            found?
+        }
+        _ => return None,
+    };
+
+    let flags = read_u32(cd_slice, 12, false)?;
+    let ident_offset = read_u32(cd_slice, 20, false)? as usize;
+    let ident = cd_slice
+        .get(ident_offset..)
+        .and_then(|s| read_c_string(s, 0, 256))
+        .unwrap_or_else(|| "<unnamed>".to_owned());
+    let is_adhoc = flags & CS_ADHOC != 0;
+    let hardened = flags & CS_RUNTIME != 0;
+    let linker_signed = flags & CS_LINKER_SIGNED != 0;
+    let mut labels = Vec::new();
+    if is_adhoc {
+        labels.push("ad-hoc");
+    }
+    if hardened {
+        labels.push("hardened-runtime");
+    }
+    if linker_signed {
+        labels.push("linker-signed");
+    }
+    if labels.is_empty() {
+        labels.push("standard");
+    }
+    let summary = format!("id={ident}; flags={} (0x{flags:08X})", labels.join("+"));
+    Some((summary, is_adhoc))
 }
 
 #[cfg(test)]
@@ -531,5 +605,50 @@ pub(super) mod tests {
         broken[32 + 4..32 + 8].copy_from_slice(&4096u32.to_le_bytes());
         let report = inspect_macho(&broken).unwrap().expect("Mach-O");
         assert!(!report.parse_warnings.is_empty());
+    }
+
+    #[test]
+    fn parses_macho_code_signature_superblob_and_flags_adhoc() {
+        let mut sig_cmd = Vec::new();
+        sig_cmd.extend(0x1D_u32.to_le_bytes()); // LC_CODE_SIGNATURE
+        sig_cmd.extend(16_u32.to_le_bytes());
+        sig_cmd.extend(0_u32.to_le_bytes()); // placeholder dataoff
+        sig_cmd.extend(0_u32.to_le_bytes()); // placeholder datasize
+        let mut base = image(2, 0x0020_0000, &[sig_cmd]);
+        let dataoff = base.len() as u32;
+
+        // Build CS_SuperBlob containing 1 CS_CodeDirectory (ad-hoc + hardened-runtime)
+        let mut cd = vec![0_u8; 44];
+        cd[0..4].copy_from_slice(&0xFADE_0C02_u32.to_be_bytes());
+        cd[12..16].copy_from_slice(&(0x0002_u32 | 0x0001_0000).to_be_bytes());
+        cd[20..24].copy_from_slice(&44_u32.to_be_bytes()); // ident_offset
+        cd.extend_from_slice(b"com.example.implant\0");
+        let cd_len = cd.len() as u32;
+        cd[4..8].copy_from_slice(&cd_len.to_be_bytes());
+
+        let mut sb = Vec::new();
+        sb.extend(0xFADE_0CC0_u32.to_be_bytes());
+        sb.extend((20 + cd_len).to_be_bytes());
+        sb.extend(1_u32.to_be_bytes()); // count = 1
+        sb.extend(0_u32.to_be_bytes()); // type = CSSLOT_CODEDIRECTORY
+        sb.extend(20_u32.to_be_bytes()); // blob_off = 20
+        sb.extend(&cd);
+
+        // Patch LC_CODE_SIGNATURE dataoff & datasize inside command (at byte 32+8, 32+12)
+        base[40..44].copy_from_slice(&dataoff.to_le_bytes());
+        base[44..48].copy_from_slice(&(sb.len() as u32).to_le_bytes());
+        base.extend(&sb);
+
+        let report = inspect_macho(&base).unwrap().expect("Mach-O");
+        assert_eq!(
+            report.code_signature_summary.as_deref(),
+            Some("id=com.example.implant; flags=ad-hoc+hardened-runtime (0x00010002)")
+        );
+        assert!(
+            report
+                .suspicious_properties
+                .iter()
+                .any(|s| s.contains("CS_ADHOC"))
+        );
     }
 }

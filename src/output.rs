@@ -754,6 +754,9 @@ pub fn write_managed_and_signature(
             executable.delay_imports.len()
         )?;
     }
+    if let Some(sig) = &executable.code_signature_summary {
+        writeln!(output, "{prefix}Mach-O code signature: {sig}")?;
+    }
     if let Some(dotnet) = &executable.dotnet {
         write_dotnet(output, dotnet, prefix)?;
     }

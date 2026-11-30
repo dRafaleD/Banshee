@@ -85,6 +85,7 @@ pub(super) fn inspect_elf(bytes: &[u8]) -> Result<Option<ExecutableReport>> {
         checksum_verification: None,
         forwarded_exports: Vec::new(),
         delay_imports: Vec::new(),
+        code_signature_summary: None,
     };
     enrich_elf(bytes, bits, little, entry, &mut report);
     Ok(Some(report))
