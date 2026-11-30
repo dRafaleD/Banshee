@@ -2039,5 +2039,34 @@ fn export_defanged_and_scan_ioc_summary_work_standalone() {
     assert!(misp_str.contains("ja3-fingerprint-md5"));
     assert!(misp_str.contains("TLS JA4 fingerprint"));
 
+    // 4) `timeline --format jsonl` streams valid NDJSON lines per event.
+    let eml_path = directory.join("sample.eml");
+    std::fs::write(
+        &eml_path,
+        "From: a@example.com\r\nTo: b@example.com\r\nSubject: s\r\nDate: Fri, 16 Oct 2026 09:12:44 +0000\r\n\r\nbody\r\n",
+    )
+    .expect("write eml");
+    let tl_out = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["timeline", "--format", "jsonl"])
+        .arg(&eml_path)
+        .output()
+        .expect("run timeline jsonl");
+    assert!(
+        tl_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tl_out.stderr)
+    );
+    let tl_lines: Vec<&str> = std::str::from_utf8(&tl_out.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert!(tl_lines.len() >= 2, "{:?}", tl_lines);
+    for line in tl_lines {
+        let obj: serde_json::Value = serde_json::from_str(line).expect("valid ndjson line");
+        assert!(obj["time"].is_string());
+        assert!(obj["event"].is_string());
+    }
+
     std::fs::remove_dir_all(directory).expect("cleanup");
 }

@@ -21,6 +21,7 @@ const MAX_ARCHIVE_ENTRIES: usize = 1_000;
 pub enum TimelineFormat {
     Text,
     Json,
+    Jsonl,
     Csv,
 }
 
@@ -252,12 +253,25 @@ pub fn build(
     })
 }
 
+pub fn render_jsonl(report: &TimelineReport) -> Result<String> {
+    let mut out = String::new();
+    for event in &report.events {
+        out.push_str(&serde_json::to_string(event)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 pub fn print(report: &TimelineReport, format: TimelineFormat) -> Result<()> {
     crate::output::with_output(|output| {
         match format {
             TimelineFormat::Json => {
                 serde_json::to_writer_pretty(&mut *output, report)?;
                 writeln!(output)?;
+            }
+            TimelineFormat::Jsonl => {
+                let jsonl = render_jsonl(report)?;
+                write!(output, "{jsonl}")?;
             }
             TimelineFormat::Csv => {
                 writeln!(output, "time,event,source,detail")?;
@@ -319,6 +333,7 @@ impl std::fmt::Display for TimelineFormat {
         formatter.write_str(match self {
             Self::Text => "text",
             Self::Json => "json",
+            Self::Jsonl => "jsonl",
             Self::Csv => "csv",
         })
     }
@@ -378,6 +393,13 @@ mod tests {
             .map(|event| event.event.as_str())
             .collect();
         assert_eq!(events, ["file modified"]);
+
+        let jsonl = super::render_jsonl(&shallow).unwrap();
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"event\":\"email Date header\""));
+        assert!(lines[1].contains("\"event\":\"file modified\""));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }
