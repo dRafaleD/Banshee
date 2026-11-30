@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -29,6 +29,20 @@ struct BehaviorInputEvent {
     detail: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BehaviorTlsFingerprints {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ja3: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ja4: Vec<String>,
+}
+
+impl BehaviorTlsFingerprints {
+    pub fn is_empty(&self) -> bool {
+        self.ja3.is_empty() && self.ja4.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BehaviorIndicatorsReport {
     pub kind: &'static str,
@@ -39,6 +53,8 @@ pub struct BehaviorIndicatorsReport {
     pub event_count: usize,
     pub network_event_count: usize,
     pub observables: IocReport,
+    #[serde(default, skip_serializing_if = "BehaviorTlsFingerprints::is_empty")]
+    pub tls_fingerprints: BehaviorTlsFingerprints,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
@@ -148,6 +164,8 @@ pub fn analyze_str(
     let include_domain =
         config.only.is_empty() || config.only.contains(&BehaviorObservableKind::Domain);
     let include_url = config.only.is_empty() || config.only.contains(&BehaviorObservableKind::Url);
+    let mut ja3_set = BTreeSet::new();
+    let mut ja4_set = BTreeSet::new();
 
     for (idx, event) in doc.events.iter().enumerate() {
         let is_network = matches!(event.kind.as_str(), "network-connection" | "dns-query");
@@ -162,6 +180,9 @@ pub fn analyze_str(
                 .any(|allowed| allowed.as_str() == event.kind)
         {
             continue;
+        }
+        if config.only.is_empty() && event.kind == "network-connection" {
+            collect_tls_fingerprints(&event.detail, &mut ja3_set, &mut ja4_set);
         }
         let one_based_pos = idx + 1;
         let opts = ExtractOptions {
@@ -263,7 +284,62 @@ pub fn analyze_str(
             match_limit_reached,
             iocs,
         },
+        tls_fingerprints: BehaviorTlsFingerprints {
+            ja3: ja3_set.into_iter().collect(),
+            ja4: ja4_set.into_iter().collect(),
+        },
     })
+}
+
+fn collect_tls_fingerprints(detail: &str, ja3: &mut BTreeSet<String>, ja4: &mut BTreeSet<String>) {
+    for prefix in ["ja3_hash=", "ja3:"] {
+        for candidate in scan_prefixed_tokens(detail, prefix) {
+            if candidate.len() == 32 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+                ja3.insert(candidate.to_ascii_lowercase());
+            }
+        }
+    }
+    for prefix in ["ja4_hash=", "ja4:"] {
+        for candidate in scan_prefixed_tokens(detail, prefix) {
+            if is_valid_ja4(candidate) {
+                ja4.insert(candidate.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+fn scan_prefixed_tokens<'a>(detail: &'a str, prefix: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = detail[offset..].find(prefix) {
+        let start = offset + rel + prefix.len();
+        let token = detail[start..]
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, ']' | ',' | ';' | ')'))
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !token.is_empty() {
+            out.push(token);
+        }
+        offset = start;
+    }
+    out
+}
+
+fn is_valid_ja4(candidate: &str) -> bool {
+    let mut parts = candidate.split('_');
+    let (Some(a), Some(b), Some(c), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    a.len() == 10
+        && b.len() == 12
+        && c.len() == 12
+        && a.starts_with(['t', 'q', 'd'])
+        && a.bytes().all(|ch| ch.is_ascii_alphanumeric())
+        && b.bytes().all(|ch| ch.is_ascii_hexdigit())
+        && c.bytes().all(|ch| ch.is_ascii_hexdigit())
 }
 
 pub fn print_report(
@@ -380,5 +456,54 @@ mod tests {
         assert_eq!(filtered.observables.iocs.len(), 1);
         assert_eq!(filtered.observables.iocs[0].value, "192.0.2.1");
         assert_eq!(filtered.observables.iocs[0].first_line, Some(3));
+    }
+
+    #[test]
+    fn extracts_ja3_and_ja4_fingerprints_without_breaking_observables() {
+        let sha = "b".repeat(64);
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "caseId": "tls-fp-case",
+            "sampleSha256": sha,
+            "source": "kinedex-dry-run",
+            "events": [
+                {
+                    "timestamp": "2026-11-30T10:00:00Z",
+                    "kind": "network-connection",
+                    "detail": "tls-sni:c2.example.invalid [ver=0x0303 ja3_hash=0123456789ABCDEF0123456789abcdef ja4_hash=t13d1516h2_8daaf6152771_e5627efa2ab1]"
+                }
+            ]
+        })
+        .to_string();
+
+        let rep = analyze_str(
+            &doc,
+            BehaviorExtractConfig {
+                path: Path::new("capture.json"),
+                allowlist: &PatternList::default(),
+                denylist: &PatternList::default(),
+                sort: IocSort::Kind,
+                max_locations: 20,
+                max_matches: 10_000,
+                defanged: false,
+                only: &[],
+                event_kinds: &[],
+            },
+        )
+        .expect("tls fingerprint extract");
+        assert_eq!(
+            rep.tls_fingerprints.ja3,
+            vec!["0123456789abcdef0123456789abcdef"]
+        );
+        assert_eq!(
+            rep.tls_fingerprints.ja4,
+            vec!["t13d1516h2_8daaf6152771_e5627efa2ab1"]
+        );
+        assert!(
+            rep.observables
+                .iocs
+                .iter()
+                .any(|i| i.value == "c2.example.invalid")
+        );
     }
 }

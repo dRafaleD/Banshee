@@ -31,6 +31,9 @@ pub enum ExportFormat {
     Csv,
     /// Defanged plain-text IOC list grouped by indicator type
     Defanged,
+    /// Deduplicated raw IOCs, one indicator per line for blocklists/SIEMs
+    #[value(name = "ioc-txt")]
+    IocTxt,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +55,8 @@ enum ObservableKind {
     Sha1,
     Sha256,
     Sha512,
+    Ja3,
+    Ja4,
 }
 
 impl ObservableKind {
@@ -87,6 +92,8 @@ impl ObservableKind {
             Self::Sha1 => "sha1",
             Self::Sha256 => "sha256",
             Self::Sha512 => "sha512",
+            Self::Ja3 => "ja3",
+            Self::Ja4 => "ja4",
         }
     }
 
@@ -98,7 +105,9 @@ impl ObservableKind {
             Self::Ipv6 => crate::ioc::IocKind::Ipv6,
             Self::Mac => crate::ioc::IocKind::Mac,
             Self::Url => crate::ioc::IocKind::Url,
-            Self::Md5 | Self::Sha1 | Self::Sha256 | Self::Sha512 => crate::ioc::IocKind::Hash,
+            Self::Md5 | Self::Sha1 | Self::Sha256 | Self::Sha512 | Self::Ja3 | Self::Ja4 => {
+                crate::ioc::IocKind::Hash
+            }
         }
     }
 
@@ -158,6 +167,7 @@ pub fn export(path: &Path, format: ExportFormat, output: &mut dyn Write) -> Resu
         }
         ExportFormat::Csv => write_csv(output, &data)?,
         ExportFormat::Defanged => write_defanged(output, &data)?,
+        ExportFormat::IocTxt => write_ioc_txt(output, &data)?,
     }
     Ok(data.summary)
 }
@@ -190,7 +200,37 @@ fn collect_behavior(report: &Value) -> Result<ExportData> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    Ok(collect_iocs(sample, iocs))
+    let mut data = collect_iocs(sample, iocs);
+    let mut seen: BTreeSet<(ObservableKind, String)> = data
+        .observables
+        .iter()
+        .map(|o| (o.kind, o.value.clone()))
+        .collect();
+    for (ptr, kind) in [
+        ("/tls_fingerprints/ja3", ObservableKind::Ja3),
+        ("/tls_fingerprints/ja4", ObservableKind::Ja4),
+    ] {
+        if let Some(items) = report.pointer(ptr).and_then(Value::as_array) {
+            for item in items {
+                if let Some(val) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && seen.insert((kind, val.to_owned()))
+                {
+                    data.observables.push(Observable {
+                        kind,
+                        value: val.to_owned(),
+                        occurrences: 1,
+                    });
+                }
+            }
+        }
+    }
+    data.observables.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.value.cmp(&right.value))
+    });
+    data.summary.exported = data.observables.len();
+    Ok(data)
 }
 
 fn collect(report: &Value) -> Result<ExportData> {
@@ -296,6 +336,9 @@ fn stix_bundle(data: &ExportData, timestamp: &str) -> Value {
                 })
             }
             None => {
+                if matches!(observable.kind, ObservableKind::Ja3 | ObservableKind::Ja4) {
+                    continue;
+                }
                 let kind = match observable.kind {
                     ObservableKind::Domain => "domain-name",
                     ObservableKind::Email => "email-addr",
@@ -456,6 +499,12 @@ fn misp_event(data: &ExportData, now: OffsetDateTime) -> Value {
                 "Payload delivery",
                 "hash string in sample content",
             ),
+            ObservableKind::Ja3 => (
+                "ja3-fingerprint-md5",
+                "Network activity",
+                "observed TLS JA3 fingerprint",
+            ),
+            ObservableKind::Ja4 => ("other", "Network activity", "TLS JA4 fingerprint"),
         };
         attributes.push(misp_attribute(kind, category, &observable.value, comment));
     }
@@ -551,6 +600,17 @@ fn write_defanged(output: &mut dyn Write, data: &ExportData) -> Result<()> {
         if observable.occurrences > 1 {
             writeln!(output, "{safe_value}\tx{}", observable.occurrences)?;
         } else {
+            writeln!(output, "{safe_value}")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_ioc_txt(output: &mut dyn Write, data: &ExportData) -> Result<()> {
+    let mut emitted = BTreeSet::new();
+    for observable in &data.observables {
+        let safe_value = crate::output::terminal_safe(&observable.value);
+        if !safe_value.is_empty() && emitted.insert(safe_value.clone()) {
             writeln!(output, "{safe_value}")?;
         }
     }
@@ -812,6 +872,20 @@ mod tests {
             text.contains(
                 "SHA-256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             )
+        );
+
+        let mut ioc_txt = Vec::new();
+        super::write_ioc_txt(&mut ioc_txt, &data).expect("ioc-txt");
+        let lines: Vec<&str> = std::str::from_utf8(&ioc_txt).unwrap().lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "a.example.test",
+                "192.0.2.1",
+                "00:11:22:33:44:55",
+                "http://b.example.test/",
+                "0123456789abcdef0123456789abcdef",
+            ]
         );
     }
 }

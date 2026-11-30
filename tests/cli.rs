@@ -1979,5 +1979,65 @@ fn export_defanged_and_scan_ioc_summary_work_standalone() {
         "{defanged_text}"
     );
 
+    // 3) `behavior` extracts JA3/JA4 and `export --format ioc-txt|misp` handles them.
+    let beh_path = directory.join("kinedex-capture.json");
+    std::fs::write(
+        &beh_path,
+        serde_json::json!({
+            "schemaVersion": 1,
+            "caseId": "beh-ja4",
+            "sampleSha256": "d".repeat(64),
+            "source": "kinedex-dry-run",
+            "events": [
+                {
+                    "timestamp": "2026-11-30T10:00:00Z",
+                    "kind": "network-connection",
+                    "detail": "tls-sni:c2.example.invalid [ja3_hash=0123456789abcdef0123456789abcdef ja4_hash=t13d1516h2_8daaf6152771_e5627efa2ab1]"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("write capture");
+    let beh_out = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["behavior"])
+        .arg(&beh_path)
+        .args(["--json"])
+        .output()
+        .expect("run behavior");
+    assert!(beh_out.status.success());
+    let beh_json: serde_json::Value = serde_json::from_slice(&beh_out.stdout).expect("beh json");
+    assert_eq!(
+        beh_json["tls_fingerprints"]["ja4"][0],
+        "t13d1516h2_8daaf6152771_e5627efa2ab1"
+    );
+
+    let beh_ind_path = directory.join("behavior-ja4-ind.json");
+    std::fs::write(&beh_ind_path, &beh_out.stdout).expect("write behavior ind");
+    let ioc_txt_out = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["export"])
+        .arg(&beh_ind_path)
+        .args(["--format", "ioc-txt"])
+        .output()
+        .expect("export ioc-txt");
+    assert!(ioc_txt_out.status.success());
+    let ioc_txt_str = String::from_utf8_lossy(&ioc_txt_out.stdout);
+    assert!(ioc_txt_str.contains("c2.example.invalid"));
+    assert!(ioc_txt_str.contains("t13d1516h2_8daaf6152771_e5627efa2ab1"));
+
+    let misp_out = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["export"])
+        .arg(&beh_ind_path)
+        .args(["--format", "misp"])
+        .output()
+        .expect("export misp");
+    assert!(misp_out.status.success());
+    let misp_str = String::from_utf8_lossy(&misp_out.stdout);
+    assert!(misp_str.contains("ja3-fingerprint-md5"));
+    assert!(misp_str.contains("TLS JA4 fingerprint"));
+
     std::fs::remove_dir_all(directory).expect("cleanup");
 }

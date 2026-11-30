@@ -316,6 +316,21 @@ pub(super) fn inspect(bytes: &[u8]) -> DocumentReport {
             }
         }
     }
+    for (_, value) in headers.iter().filter(|(name, _)| name == "received-spf") {
+        let verdict = value
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .find(|tok| !tok.is_empty())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !verdict.is_empty() {
+            report.property("received-spf", verdict.clone());
+            if matches!(verdict.as_str(), "fail" | "softfail" | "permerror") {
+                report
+                    .suspicious_properties
+                    .push(format!("Email Received-SPF result is {verdict}"));
+            }
+        }
+    }
 
     let from_domain = header(&headers, "from").and_then(domain);
     for name in ["reply-to", "return-path"] {
@@ -548,5 +563,20 @@ Date: Mon, 12 Oct 2026 10:00:00 +0000\nMessage-ID: <2@example.test>\n\nSee https
         message.push_str("--z\nContent-Transfer-Encoding: base64\n\n@@@not base64@@@\n");
         let _ = inspect(message.as_bytes());
         let _ = inspect(b"\xff\xfe\x00garbage");
+    }
+
+    #[test]
+    fn flags_received_spf_fail_when_authentication_results_absent() {
+        let message = "Received-SPF: fail (mx.victim.test: domain of alert@spoof.test does not designate 198.51.100.2)\n\
+From: alert@spoof.test\nSubject: Verify\nMessage-ID: <9@spoof.test>\n\nClick here.\n";
+        let report = inspect(message.as_bytes());
+        assert!(
+            report
+                .suspicious_properties
+                .iter()
+                .any(|s| s == "Email Received-SPF result is fail"),
+            "{:?}",
+            report.suspicious_properties
+        );
     }
 }
