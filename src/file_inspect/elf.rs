@@ -312,6 +312,24 @@ fn flag_elf_properties(
             .suspicious_properties
             .push("ELF declares a writable and executable (W+X) PT_LOAD segment".to_owned());
     }
+    let sensitive_elf_apis: Vec<&str> = report
+        .imports
+        .iter()
+        .flat_map(|lib| lib.symbols.iter().map(String::as_str))
+        .filter(|sym| {
+            matches!(
+                *sym,
+                "ptrace" | "memfd_create" | "mprotect" | "dlopen" | "execve"
+            )
+        })
+        .take(8)
+        .collect();
+    if !sensitive_elf_apis.is_empty() {
+        report.suspicious_properties.push(format!(
+            "ELF references sensitive process/memory API(s): {}",
+            sensitive_elf_apis.join(", ")
+        ));
+    }
 }
 
 fn contains_upx_marker(bytes: &[u8]) -> bool {
