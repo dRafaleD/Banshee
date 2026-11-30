@@ -137,6 +137,9 @@ pub struct ExecutableReport {
     /// PE export forwarder mappings (`dll.Symbol`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub forwarded_exports: Vec<ForwardedExport>,
+    /// PE delay-load import directory entries (`DataDirectory[13]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delay_imports: Vec<ImportLibrary>,
 }
 
 #[derive(Debug, Clone, Serialize)]

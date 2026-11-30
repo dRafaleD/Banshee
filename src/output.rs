@@ -735,6 +735,25 @@ pub fn write_managed_and_signature(
             executable.forwarded_exports.len()
         )?;
     }
+    if !executable.delay_imports.is_empty() {
+        let total_syms: usize = executable
+            .delay_imports
+            .iter()
+            .map(|d| d.symbols.len())
+            .sum();
+        let preview = executable
+            .delay_imports
+            .iter()
+            .take(5)
+            .map(|d| format!("{} ({})", d.name, d.symbols.len()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            output,
+            "{prefix}Delay-Load imports ({} DLL / {total_syms} symbol(s)): {preview}",
+            executable.delay_imports.len()
+        )?;
+    }
     if let Some(dotnet) = &executable.dotnet {
         write_dotnet(output, dotnet, prefix)?;
     }

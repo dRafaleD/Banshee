@@ -157,6 +157,10 @@ pub fn compare(left: &Path, right: &Path) -> Result<AnalysisDiff> {
             "file.executable.forwarded_exports",
             "/file/executable/forwarded_exports",
         ),
+        (
+            "file.executable.delay_imports",
+            "/file/executable/delay_imports",
+        ),
         ("file.document.properties", "/file/document/properties"),
         ("file.format", "/file/format"),
         ("file.size", "/file/size"),

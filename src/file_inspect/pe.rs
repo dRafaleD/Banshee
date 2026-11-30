@@ -65,6 +65,7 @@ pub(super) fn inspect_pe(bytes: &[u8]) -> Result<Option<ExecutableReport>> {
         authenticode: None,
         checksum_verification: verify_pe_checksum(bytes, optional + 64),
         forwarded_exports: Vec::new(),
+        delay_imports: Vec::new(),
     };
     if let Some(chk) = &report.checksum_verification
         && chk.status == "mismatch"
@@ -230,6 +231,27 @@ fn enrich_pe(
         );
     }
 
+    if let Some((delay_rva, delay_size)) = directory(13)
+        && delay_rva != 0
+        && delay_size != 0
+    {
+        let image_base = if bits == 64 {
+            read_u64(bytes, optional + 24, true).unwrap_or(0)
+        } else {
+            u64::from(read_u32(bytes, optional + 28, true).unwrap_or(0))
+        };
+        parse_pe_delay_imports(
+            bytes,
+            delay_rva,
+            delay_size,
+            bits,
+            image_base,
+            &section_maps,
+            size_of_headers,
+            report,
+        );
+    }
+
     if let Some((cli_rva, cli_size)) = directory(14)
         && cli_rva != 0
         && cli_size != 0
@@ -382,56 +404,180 @@ fn parse_pe_imports(
             symbols: Vec::new(),
             symbols_truncated: false,
         };
-        let Some(thunk_start) = pe_rva_to_offset(thunk_rva, sections, size_of_headers) else {
-            report.parse_warnings.push(format!(
-                "PE import thunk table for '{}' is unavailable",
+        if !read_pe_thunk_library(
+            bytes,
+            &mut library,
+            thunk_rva,
+            bits,
+            0,
+            sections,
+            size_of_headers,
+            &mut symbols_seen,
+            &mut report.parse_warnings,
+        ) {
+            report.imports_truncated = true;
+        }
+        report.imports.push(library);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_pe_thunk_library(
+    bytes: &[u8],
+    library: &mut ImportLibrary,
+    thunk_rva: u32,
+    bits: u8,
+    va_base: u64,
+    sections: &[PeSectionMap],
+    size_of_headers: u32,
+    symbols_seen: &mut usize,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some(thunk_start) = pe_rva_to_offset(thunk_rva, sections, size_of_headers) else {
+        warnings.push(format!(
+            "PE import thunk table for '{}' is unavailable",
+            library.name
+        ));
+        return true;
+    };
+    let thunk_size = if bits == 64 { 8 } else { 4 };
+    let ordinal_mask = if bits == 64 {
+        0x8000_0000_0000_0000
+    } else {
+        0x8000_0000
+    };
+    loop {
+        if *symbols_seen >= MAX_IMPORT_SYMBOLS {
+            library.symbols_truncated = true;
+            return false;
+        }
+        let offset = thunk_start.saturating_add(library.symbols.len() * thunk_size);
+        let value = if bits == 64 {
+            read_u64(bytes, offset, true)
+        } else {
+            read_u32(bytes, offset, true).map(u64::from)
+        };
+        let Some(value) = value else {
+            warnings.push(format!(
+                "PE import thunk table for '{}' is truncated",
                 library.name
             ));
-            report.imports.push(library);
-            continue;
+            break;
         };
-        let thunk_size = if bits == 64 { 8 } else { 4 };
-        loop {
-            if symbols_seen >= MAX_IMPORT_SYMBOLS {
-                library.symbols_truncated = true;
-                report.imports_truncated = true;
-                break;
-            }
-            let offset = thunk_start.saturating_add(library.symbols.len() * thunk_size);
-            let value = if bits == 64 {
-                read_u64(bytes, offset, true)
+        if value == 0 {
+            break;
+        }
+        let symbol = if value & ordinal_mask != 0 {
+            format!("#{}", value & 0xffff)
+        } else {
+            let resolved_rva = if va_base > 0 && value >= va_base {
+                value - va_base
             } else {
-                read_u32(bytes, offset, true).map(u64::from)
+                value
             };
-            let Some(value) = value else {
-                report.parse_warnings.push(format!(
-                    "PE import thunk table for '{}' is truncated",
-                    library.name
-                ));
-                break;
-            };
-            if value == 0 {
-                break;
-            }
-            let ordinal_mask = if bits == 64 {
-                0x8000_0000_0000_0000
-            } else {
-                0x8000_0000
-            };
-            let symbol = if value & ordinal_mask != 0 {
-                format!("#{}", value & 0xffff)
-            } else if value <= u64::from(u32::MAX) {
-                pe_rva_to_offset(value as u32, sections, size_of_headers)
+            if let Ok(rva32) = u32::try_from(resolved_rva) {
+                pe_rva_to_offset(rva32, sections, size_of_headers)
                     .and_then(|offset| offset.checked_add(2))
                     .and_then(|offset| read_c_string(bytes, offset, MAX_EXECUTABLE_STRING_BYTES))
                     .unwrap_or_else(|| "<unresolved-name>".to_owned())
             } else {
                 "<invalid-name-rva>".to_owned()
-            };
-            library.symbols.push(symbol);
-            symbols_seen += 1;
+            }
+        };
+        library.symbols.push(symbol);
+        *symbols_seen += 1;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_pe_delay_imports(
+    bytes: &[u8],
+    directory_rva: u32,
+    directory_size: u32,
+    bits: u8,
+    image_base: u64,
+    sections: &[PeSectionMap],
+    size_of_headers: u32,
+    report: &mut ExecutableReport,
+) {
+    let Some(start) = pe_rva_to_offset(directory_rva, sections, size_of_headers) else {
+        report
+            .parse_warnings
+            .push("PE delay-import directory RVA cannot be mapped to file data".to_owned());
+        return;
+    };
+    let descriptor_limit = (usize::try_from(directory_size).unwrap_or(usize::MAX) / 32)
+        .saturating_add(1)
+        .min(MAX_IMPORT_LIBRARIES + 1);
+    let mut symbols_seen = 0_usize;
+    let to_rva = |attrs: u32, raw: u32| -> u32 {
+        if raw == 0 || (attrs & 1) != 0 {
+            return raw;
         }
-        report.imports.push(library);
+        let raw64 = u64::from(raw);
+        if image_base > 0 && raw64 >= image_base {
+            u32::try_from(raw64 - image_base).unwrap_or(raw)
+        } else {
+            raw
+        }
+    };
+    for index in 0..descriptor_limit {
+        let offset = start.saturating_add(index.saturating_mul(32));
+        let Some(descriptor) = bytes.get(offset..offset.saturating_add(32)) else {
+            report
+                .parse_warnings
+                .push("PE delay-import descriptor table is truncated".to_owned());
+            break;
+        };
+        if descriptor.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        if report.delay_imports.len() >= MAX_IMPORT_LIBRARIES {
+            report.imports_truncated = true;
+            break;
+        }
+        let attrs = read_u32(descriptor, 0, true).unwrap_or(0);
+        let raw_name = read_u32(descriptor, 4, true).unwrap_or(0);
+        let raw_iat = read_u32(descriptor, 12, true).unwrap_or(0);
+        let raw_int = read_u32(descriptor, 16, true).unwrap_or(0);
+        if raw_name == 0 && raw_iat == 0 && raw_int == 0 {
+            break;
+        }
+        let name_rva = to_rva(attrs, raw_name);
+        let name = pe_rva_to_offset(name_rva, sections, size_of_headers)
+            .and_then(|off| read_c_string(bytes, off, MAX_EXECUTABLE_STRING_BYTES))
+            .unwrap_or_else(|| {
+                report
+                    .parse_warnings
+                    .push(format!("PE delay-import DLL {index} name is unavailable"));
+                format!("<delay-library-{index}>")
+            });
+        let thunk_rva = if raw_int != 0 {
+            to_rva(attrs, raw_int)
+        } else {
+            to_rva(attrs, raw_iat)
+        };
+        let va_base = if (attrs & 1) == 0 { image_base } else { 0 };
+        let mut library = ImportLibrary {
+            name,
+            symbols: Vec::new(),
+            symbols_truncated: false,
+        };
+        if !read_pe_thunk_library(
+            bytes,
+            &mut library,
+            thunk_rva,
+            bits,
+            va_base,
+            sections,
+            size_of_headers,
+            &mut symbols_seen,
+            &mut report.parse_warnings,
+        ) {
+            report.imports_truncated = true;
+        }
+        report.delay_imports.push(library);
     }
 }
 
@@ -648,5 +794,49 @@ mod tests {
         pe[opt + 64..opt + 68].copy_from_slice(&computed.to_le_bytes());
         let good = inspect_pe(&pe).unwrap().unwrap();
         assert_eq!(good.checksum_verification.unwrap().status, "valid");
+    }
+
+    #[test]
+    fn parses_pe32_delay_load_imports_with_legacy_vas() {
+        let mut pe = vec![0_u8; 0x380];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x014C_u16.to_le_bytes()); // x86
+        pe[0x86..0x88].copy_from_slice(&1_u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&224_u16.to_le_bytes());
+
+        let opt = 0x98;
+        let image_base = 0x0040_0000_u32;
+        pe[opt..opt + 2].copy_from_slice(&0x10B_u16.to_le_bytes()); // PE32
+        pe[opt + 28..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[opt + 68..opt + 70].copy_from_slice(&3_u16.to_le_bytes());
+        pe[opt + 92..opt + 96].copy_from_slice(&16_u32.to_le_bytes());
+
+        // DataDirectory[13] = Delay Import at opt + 96 + 13 * 8 = opt + 200
+        pe[opt + 200..opt + 204].copy_from_slice(&0x1000_u32.to_le_bytes());
+        pe[opt + 204..opt + 208].copy_from_slice(&64_u32.to_le_bytes());
+
+        let sec = opt + 224;
+        pe[sec..sec + 8].copy_from_slice(b".rdata\0\0");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x180_u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x180_u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200_u32.to_le_bytes());
+
+        // Section raw 0x200 = RVA 0x1000
+        pe[0x200..0x204].copy_from_slice(&0_u32.to_le_bytes()); // grAttrs = 0 (VA)
+        pe[0x204..0x208].copy_from_slice(&(image_base + 0x1040).to_le_bytes()); // szName
+        pe[0x210..0x214].copy_from_slice(&(image_base + 0x1060).to_le_bytes()); // pINT
+        pe[0x240..0x24C].copy_from_slice(b"WINHTTP.dll\0");
+        pe[0x260..0x264].copy_from_slice(&(image_base + 0x1080).to_le_bytes());
+        pe[0x280..0x282].copy_from_slice(&1_u16.to_le_bytes());
+        pe[0x282..0x28E].copy_from_slice(b"WinHttpOpen\0");
+
+        let report = inspect_pe(&pe).unwrap().unwrap();
+        assert_eq!(report.delay_imports.len(), 1);
+        assert_eq!(report.delay_imports[0].name, "WINHTTP.dll");
+        assert_eq!(report.delay_imports[0].symbols, vec!["WinHttpOpen"]);
     }
 }
