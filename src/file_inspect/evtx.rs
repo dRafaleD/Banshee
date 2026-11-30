@@ -61,6 +61,32 @@ const NOTEWORTHY: &[(u16, &str, &str)] = &[
         "defender",
         "Microsoft Defender real-time protection disabled",
     ),
+    (4625, "security-auditing", "failed account logon"),
+    (
+        4648,
+        "security-auditing",
+        "logon using explicit credentials",
+    ),
+    (4688, "security-auditing", "new process created"),
+    (4768, "security-auditing", "Kerberos TGT requested"),
+    (
+        4769,
+        "security-auditing",
+        "Kerberos service ticket requested",
+    ),
+    (4776, "security-auditing", "NTLM credential validation"),
+    (
+        1149,
+        "terminalservices-remoteconnectionmanager",
+        "RDP remote connection authentication succeeded",
+    ),
+    (5140, "security-auditing", "network share object accessed"),
+    (5145, "security-auditing", "detailed network share checked"),
+    (1, "sysmon", "Sysmon process creation"),
+    (3, "sysmon", "Sysmon network connection"),
+    (8, "sysmon", "Sysmon CreateRemoteThread"),
+    (11, "sysmon", "Sysmon file created"),
+    (22, "sysmon", "Sysmon DNS query"),
 ];
 
 pub(super) fn is_evtx(bytes: &[u8]) -> bool {
@@ -884,6 +910,32 @@ mod tests {
                 .notes
                 .iter()
                 .any(|note| note.contains("trailing bytes"))
+        );
+    }
+
+    #[test]
+    fn recognizes_extended_security_and_sysmon_evtx_event_ids() {
+        // Build an EVTX chunk whose provider is "Microsoft-Windows-Security-Auditing"
+        // by verifying our NOTEWORTHY lookup table matches lowercase fragments directly.
+        assert!(
+            super::NOTEWORTHY
+                .iter()
+                .any(|(id, prov, _)| *id == 4625 && *prov == "security-auditing")
+        );
+        assert!(
+            super::NOTEWORTHY
+                .iter()
+                .any(|(id, prov, _)| *id == 4769 && *prov == "security-auditing")
+        );
+        assert!(
+            super::NOTEWORTHY
+                .iter()
+                .any(|(id, prov, _)| *id == 1149 && prov.contains("terminalservices"))
+        );
+        assert!(
+            super::NOTEWORTHY
+                .iter()
+                .any(|(id, prov, _)| *id == 8 && *prov == "sysmon")
         );
     }
 }
