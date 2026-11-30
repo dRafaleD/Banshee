@@ -304,6 +304,14 @@ fn flag_elf_properties(
             "ELF has no section headers, which packers and stripping tools produce".to_owned(),
         );
     }
+    if segments
+        .iter()
+        .any(|segment| segment.kind == 1 && (segment.flags & 6) == 6)
+    {
+        report
+            .suspicious_properties
+            .push("ELF declares a writable and executable (W+X) PT_LOAD segment".to_owned());
+    }
 }
 
 fn contains_upx_marker(bytes: &[u8]) -> bool {
@@ -752,5 +760,15 @@ mod tests {
         assert!(hard.pie);
         assert_eq!(hard.relro, "full");
         assert!(hard.stack_canary);
+
+        // Make PT_LOAD[0] W+X (PF_R | PF_W | PF_X = 7) and verify property alert.
+        bytes[68..72].copy_from_slice(&7u32.to_le_bytes());
+        let rwx_rep = inspect_elf(&bytes).unwrap().unwrap();
+        assert!(
+            rwx_rep
+                .suspicious_properties
+                .iter()
+                .any(|p| p.contains("W+X"))
+        );
     }
 }
