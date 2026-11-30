@@ -34,6 +34,8 @@ pub enum ExportFormat {
     /// Deduplicated raw IOCs, one indicator per line for blocklists/SIEMs
     #[value(name = "ioc-txt")]
     IocTxt,
+    /// Streaming NDJSON line per observable (kind, value, defanged, occurrences)
+    Jsonl,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -168,6 +170,7 @@ pub fn export(path: &Path, format: ExportFormat, output: &mut dyn Write) -> Resu
         ExportFormat::Csv => write_csv(output, &data)?,
         ExportFormat::Defanged => write_defanged(output, &data)?,
         ExportFormat::IocTxt => write_ioc_txt(output, &data)?,
+        ExportFormat::Jsonl => write_jsonl(output, &data)?,
     }
     Ok(data.summary)
 }
@@ -613,6 +616,22 @@ fn write_ioc_txt(output: &mut dyn Write, data: &ExportData) -> Result<()> {
         if !safe_value.is_empty() && emitted.insert(safe_value.clone()) {
             writeln!(output, "{safe_value}")?;
         }
+    }
+    Ok(())
+}
+
+fn write_jsonl(output: &mut dyn Write, data: &ExportData) -> Result<()> {
+    for observable in &data.observables {
+        let defanged = crate::ioc::defang_value(observable.kind.ioc_kind(), &observable.value);
+        let line = json!({
+            "kind": observable.kind.csv_type(),
+            "value": observable.value,
+            "defanged": defanged,
+            "occurrences": observable.occurrences,
+            "sample_sha256": data.sample.sha256,
+        });
+        serde_json::to_writer(&mut *output, &line).context("failed to write JSONL observable")?;
+        writeln!(output)?;
     }
     Ok(())
 }

@@ -2068,5 +2068,30 @@ fn export_defanged_and_scan_ioc_summary_work_standalone() {
         assert!(obj["event"].is_string());
     }
 
+    // 5) `export --format jsonl` streams valid NDJSON observables.
+    let exp_jsonl = Command::cargo_bin("banshee")
+        .expect("binary")
+        .args(["export"])
+        .arg(&beh_ind_path)
+        .args(["--format", "jsonl"])
+        .output()
+        .expect("export jsonl");
+    assert!(
+        exp_jsonl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp_jsonl.stderr)
+    );
+    let exp_lines: Vec<&str> = std::str::from_utf8(&exp_jsonl.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert!(!exp_lines.is_empty(), "{:?}", exp_lines);
+    for line in exp_lines {
+        let obj: serde_json::Value = serde_json::from_str(line).expect("valid ioc ndjson");
+        assert!(obj["kind"].is_string());
+        assert!(obj["value"].is_string());
+        assert!(obj["defanged"].is_string());
+    }
+
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
