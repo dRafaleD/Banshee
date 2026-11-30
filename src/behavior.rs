@@ -52,6 +52,8 @@ pub struct BehaviorIndicatorsReport {
     pub source: String,
     pub event_count: usize,
     pub network_event_count: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub event_kind_counts: BTreeMap<String, usize>,
     pub observables: IocReport,
     #[serde(default, skip_serializing_if = "BehaviorTlsFingerprints::is_empty")]
     pub tls_fingerprints: BehaviorTlsFingerprints,
@@ -166,8 +168,10 @@ pub fn analyze_str(
     let include_url = config.only.is_empty() || config.only.contains(&BehaviorObservableKind::Url);
     let mut ja3_set = BTreeSet::new();
     let mut ja4_set = BTreeSet::new();
+    let mut event_kind_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for (idx, event) in doc.events.iter().enumerate() {
+        *event_kind_counts.entry(event.kind.clone()).or_insert(0) += 1;
         let is_network = matches!(event.kind.as_str(), "network-connection" | "dns-query");
         if !is_network {
             continue;
@@ -275,6 +279,7 @@ pub fn analyze_str(
         source: doc.source,
         event_count,
         network_event_count,
+        event_kind_counts,
         observables: IocReport {
             input_bytes: json_text.len(),
             source: source_display,
@@ -499,6 +504,7 @@ mod tests {
             rep.tls_fingerprints.ja4,
             vec!["t13d1516h2_8daaf6152771_e5627efa2ab1"]
         );
+        assert_eq!(rep.event_kind_counts.get("network-connection"), Some(&1));
         assert!(
             rep.observables
                 .iocs
