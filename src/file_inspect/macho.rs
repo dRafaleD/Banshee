@@ -293,7 +293,20 @@ fn inspect_thin(bytes: &[u8], base: u64) -> Result<Option<ExecutableReport>> {
         offset += size;
     }
     if !rpaths.is_empty() {
-        report.rpath = Some(rpaths.join(":"));
+        let joined = rpaths.join(":");
+        if rpaths.iter().any(|rp| {
+            rp == "."
+                || rp.starts_with("./")
+                || rp.starts_with("../")
+                || ["/tmp", "/var/tmp", "/Users"]
+                    .iter()
+                    .any(|p| rp == p || rp.starts_with(&format!("{p}/")))
+        }) {
+            report.suspicious_properties.push(format!(
+                "Mach-O LC_RPATH includes writable or relative search path: {joined}"
+            ));
+        }
+        report.rpath = Some(joined);
     }
     flag_properties(&mut report, kind, flags);
     Ok(Some(report))
@@ -650,6 +663,27 @@ pub(super) mod tests {
                 .suspicious_properties
                 .iter()
                 .any(|s| s.contains("CS_ADHOC"))
+        );
+    }
+
+    #[test]
+    fn flags_writable_lc_rpath_in_macho() {
+        let path = b"/tmp/evil_rpath\0";
+        let cmdsize = 12 + path.len().div_ceil(8) * 8;
+        let mut rpath_cmd = vec![0_u8; cmdsize];
+        rpath_cmd[0..4].copy_from_slice(&0x8000_001C_u32.to_le_bytes()); // LC_RPATH
+        rpath_cmd[4..8].copy_from_slice(&(cmdsize as u32).to_le_bytes());
+        rpath_cmd[8..12].copy_from_slice(&12_u32.to_le_bytes());
+        rpath_cmd[12..12 + path.len()].copy_from_slice(path);
+
+        let base = image(2, 0x0020_0000, &[rpath_cmd]);
+        let report = inspect_macho(&base).unwrap().expect("Mach-O");
+        assert_eq!(report.rpath.as_deref(), Some("/tmp/evil_rpath"));
+        assert!(
+            report
+                .suspicious_properties
+                .iter()
+                .any(|s| s.contains("LC_RPATH") && s.contains("/tmp/evil_rpath"))
         );
     }
 }
