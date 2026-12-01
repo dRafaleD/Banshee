@@ -451,9 +451,9 @@ fn locate_tables<'a>(
         wide_blob: heap_sizes & 0x4 != 0,
     };
     let mut offset = 24;
-    for table in 0..64 {
+    for (table, row) in layout.rows.iter_mut().enumerate() {
         if valid & (1 << table) != 0 {
-            layout.rows[table] = read_u32(tables, offset, true)?;
+            *row = read_u32(tables, offset, true)?;
             offset += 4;
         }
     }
