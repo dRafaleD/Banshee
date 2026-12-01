@@ -349,13 +349,22 @@ pub fn inspect_bytes(bytes: &[u8], path: String, max_entries: usize) -> Result<F
     } else if let Some(executable) = inspect_elf(bytes)? {
         report.format = "ELF executable".to_owned();
         attach_executable(&mut report, executable);
-    } else if let Some(executable) = inspect_pe(bytes)? {
-        report.format = if executable.dotnet.is_some() {
-            "PE executable (.NET)".to_owned()
-        } else {
-            "PE executable".to_owned()
-        };
-        attach_executable(&mut report, executable);
+    } else if bytes.starts_with(b"MZ") {
+        match inspect_pe(bytes) {
+            Ok(Some(executable)) => {
+                report.format = if executable.dotnet.is_some() {
+                    "PE executable (.NET)".to_owned()
+                } else {
+                    "PE executable".to_owned()
+                };
+                attach_executable(&mut report, executable);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                report.format = "DOS MZ binary (non-PE or malformed)".to_owned();
+                report.findings.push(err.to_string());
+            }
+        }
     } else if let Some(executable) = inspect_macho(bytes)? {
         report.format = if executable.universal_architectures.is_empty() {
             "Mach-O executable".to_owned()
@@ -967,6 +976,15 @@ mod tests {
         assert_eq!(report.format, "BZip2 stream");
         assert_eq!(compression.payload_format, "UTF-8 text");
         assert_eq!(compression.decompressed_bytes, 13);
+    }
+
+    #[test]
+    fn non_pe_mz_stub_reports_gracefully_instead_of_failing() {
+        let mut stub = b"MZ\x90\xeb\x10non-pe-shellcode-stub".to_vec();
+        stub.resize(64, 0);
+        let report = inspect_bytes(&stub, "stub.bin".to_owned(), 10).expect("graceful report");
+        assert!(report.format.contains("MZ"));
+        assert!(!report.findings.is_empty());
     }
 
     #[cfg(feature = "xz")]

@@ -197,12 +197,12 @@ fn is_high_entropy(bits_per_byte: f64, length: usize) -> bool {
     if length >= DOCUMENT_BYTES {
         bits_per_byte >= 7.2
     } else {
-        length >= 32 && bits_per_byte >= 4.5
+        length >= 32 && bits_per_byte >= 5.8
     }
 }
 
 fn score(bits_per_byte: f64, length: usize, classification: Classification) -> u8 {
-    let document = length >= DOCUMENT_BYTES
+    let document = length >= 64
         && matches!(
             classification,
             Classification::PlainText | Classification::HighEntropy
@@ -275,5 +275,14 @@ mod tests {
     fn has_known_entropy_for_balanced_bytes() {
         let report = analyze("abab");
         assert_eq!(report.bits_per_byte, 1.0);
+    }
+
+    #[test]
+    fn short_source_scripts_are_not_marked_high_entropy() {
+        let script =
+            "<?php\n// short synthetic script fixture\necho 'ok';\n$x = $_POST['a'] ?? '';\n?>\n";
+        let report = analyze(script);
+        assert_eq!(report.classification, Classification::PlainText);
+        assert_eq!(report.suspicion_level, SuspicionLevel::Low);
     }
 }
