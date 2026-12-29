@@ -33,6 +33,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y pkg-config liblzma-dev
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - uses: dtolnay/rust-toolchain@f0d5300ba8908d942c808f4d31c08471d7798ba3 # nightly
+        with:
+          toolchain: nightly-2026-12-23
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: |
@@ -53,7 +55,7 @@ jobs:
       - name: Fuzz
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo +nightly fuzz run "$TARGET" -- -max_total_time=60 -timeout=10 -max_len=1048576 -rss_limit_mb=1024
+        run: cargo +nightly-2026-12-23 fuzz run "$TARGET" -- -max_total_time=60 -timeout=10 -max_len=1048576 -rss_limit_mb=1024
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: failure()
         with:
